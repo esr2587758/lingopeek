@@ -13,6 +13,7 @@ final class LingobarController: NSObject, NSWindowDelegate {
     private static let inputLoadingPanelSize = NSSize(width: 720, height: 287)
     private static let inputResultPanelSize = NSSize(width: 720, height: 420)
     private static let selectionPollInterval: TimeInterval = 0.15
+    private static let selectionSettleInterval: TimeInterval = 0.12
     private static let followUpPaneWidth: CGFloat = 420
     private static let followUpGap: CGFloat = 14
     private static let followUpMinimumHeight: CGFloat = 500
@@ -34,6 +35,7 @@ final class LingobarController: NSObject, NSWindowDelegate {
     private var registeredSelectionHotKey: LingobarHotKey?
     private var selectionPollTimer: Timer?
     private var selectionEventMonitor: Any?
+    private var selectionPresentationGate: SelectionLauncherPresentationGate
     private var emptySelectionPollCount = 0
     private var lastPresentedLauncherSelection: String?
     private var isPositioningProgrammatically = false
@@ -43,6 +45,9 @@ final class LingobarController: NSObject, NSWindowDelegate {
         let viewModel = LingobarViewModel()
         self.viewModel = viewModel
         self.appUpdater = appUpdater
+        selectionPresentationGate = SelectionLauncherPresentationGate(
+            settleInterval: Self.selectionSettleInterval
+        )
         super.init()
         viewModel.onLayoutChanged = { [weak self] in
             self?.resizePanelForCurrentState()
@@ -263,9 +268,11 @@ final class LingobarController: NSObject, NSWindowDelegate {
 
     private func startSelectionPolling() {
         stopSelectionMonitoring()
-        selectionEventMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseUp, .keyUp]) { [weak self] _ in
+        selectionEventMonitor = NSEvent.addGlobalMonitorForEvents(
+            matching: [.leftMouseDown, .leftMouseUp, .keyUp]
+        ) { [weak self] event in
             Task { @MainActor in
-                self?.pollSelectionForLauncher()
+                self?.handleSelectionEvent(event)
             }
         }
         let timer = Timer(timeInterval: Self.selectionPollInterval, repeats: true) { [weak self] _ in
@@ -275,6 +282,22 @@ final class LingobarController: NSObject, NSWindowDelegate {
         }
         RunLoop.main.add(timer, forMode: .common)
         selectionPollTimer = timer
+    }
+
+    private func handleSelectionEvent(_ event: NSEvent) {
+        switch event.type {
+        case .leftMouseDown:
+            selectionPresentationGate.interactionBegan()
+            hideSelectionLauncher()
+        case .leftMouseUp:
+            selectionPresentationGate.interactionEnded(
+                at: ProcessInfo.processInfo.systemUptime
+            )
+        case .keyUp:
+            pollSelectionForLauncher()
+        default:
+            break
+        }
     }
 
     private func stopSelectionMonitoring() {
@@ -294,6 +317,12 @@ final class LingobarController: NSObject, NSWindowDelegate {
             return
         }
         guard !isLingoPeekFrontmost else {
+            return
+        }
+        guard selectionPresentationGate.canPresent(
+            at: ProcessInfo.processInfo.systemUptime,
+            primaryMouseButtonPressed: NSEvent.pressedMouseButtons & 1 != 0
+        ) else {
             return
         }
         guard let selection = selectionReader.selectedText(),

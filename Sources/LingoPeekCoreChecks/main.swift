@@ -2695,6 +2695,35 @@ func checkSelectionFocusResolver() throws {
     try check(calls == ["frontmost", "system-wide"], "focus lookup should use browser-first fallback order")
 }
 
+func checkSelectionLauncherPresentationGate() throws {
+    var gate = SelectionLauncherPresentationGate(settleInterval: 0.12)
+
+    try check(
+        gate.canPresent(at: 1, primaryMouseButtonPressed: false),
+        "launcher polling should remain available when no selection gesture is active"
+    )
+
+    gate.interactionBegan()
+    try check(
+        !gate.canPresent(at: 2, primaryMouseButtonPressed: false),
+        "launcher should stay hidden while the user is dragging a selection"
+    )
+
+    gate.interactionEnded(at: 2)
+    try check(
+        !gate.canPresent(at: 2.119, primaryMouseButtonPressed: false),
+        "launcher should wait briefly for the browser selection to settle after mouse-up"
+    )
+    try check(
+        gate.canPresent(at: 2.12, primaryMouseButtonPressed: false),
+        "launcher should become eligible after the post-selection settle window"
+    )
+    try check(
+        !gate.canPresent(at: 3, primaryMouseButtonPressed: true),
+        "launcher should not appear during an unobserved mouse drag"
+    )
+}
+
 func checkIssue15CustomActionSourceGate() throws {
     let root = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
     let appSettingsSource = try String(
@@ -2815,11 +2844,16 @@ func checkIssue15CustomActionSourceGate() throws {
     )
     try check(
         controllerSource.contains("private static let selectionPollInterval: TimeInterval = 0.15") &&
+            controllerSource.contains("private static let selectionSettleInterval: TimeInterval = 0.12") &&
             selectionPollingSource.contains("NSEvent.addGlobalMonitorForEvents") &&
+            selectionPollingSource.contains(".leftMouseDown") &&
             selectionPollingSource.contains(".leftMouseUp") &&
             selectionPollingSource.contains(".keyUp") &&
+            selectionPollingSource.contains("selectionPresentationGate.interactionBegan()") &&
+            selectionPollingSource.contains("selectionPresentationGate.interactionEnded") &&
+            selectionPollingSource.contains("NSEvent.pressedMouseButtons") &&
             controllerSource.contains("NSEvent.removeMonitor"),
-        "selection launcher should react immediately to selection gestures and clean up its event monitor"
+        "selection launcher should wait for mouse selection completion and clean up its event monitor"
     )
     try check(
         !selectionPollingSource.contains("pendingLauncherSelection") &&
@@ -2867,6 +2901,7 @@ do {
     try checkActionTabLearningInsightsSourceGate()
     try checkFollowUpThreadMemorySourceGate()
     try checkSelectionFocusResolver()
+    try checkSelectionLauncherPresentationGate()
     try checkSelectionPermissionSourceGate()
     try checkIssue15CustomActionSourceGate()
     try checkPhraseStore()

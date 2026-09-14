@@ -2722,6 +2722,18 @@ func checkSelectionLauncherPresentationGate() throws {
         !gate.canPresent(at: 3, primaryMouseButtonPressed: true),
         "launcher should not appear during an unobserved mouse drag"
     )
+
+    gate.recordPresentedSelection("persistent browser selection")
+    try check(
+        !gate.shouldPresentSelection("persistent browser selection"),
+        "returning to an app should not redisplay its already-presented selection"
+    )
+
+    gate.interactionBegan()
+    try check(
+        gate.shouldPresentSelection("persistent browser selection"),
+        "a new selection gesture should allow the same text to present again"
+    )
 }
 
 func checkIssue15CustomActionSourceGate() throws {
@@ -2862,9 +2874,10 @@ func checkIssue15CustomActionSourceGate() throws {
     )
     try check(
         selectionPollingSource.contains("hideSelectionLauncher()") &&
+            selectionPollingSource.contains("hideSelectionLauncher(clearingPresentedSelection: false)") &&
             selectionPollingSource.contains("emptySelectionPollCount >= 2") &&
             !selectionPollingSource.contains("panel?.isVisible == true, viewModel.mode != .launcher"),
-        "selection polling should hide a confirmed stale launcher and continue while the full Lingobar is visible"
+        "selection polling should hide a stale launcher without forgetting an already-presented selection"
     )
     try check(
         inputResultPanelSource.contains("panelTitle(viewModel.action.title"),

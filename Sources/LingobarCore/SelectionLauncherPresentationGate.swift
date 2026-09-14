@@ -4,6 +4,7 @@ public struct SelectionLauncherPresentationGate {
     private let settleInterval: TimeInterval
     private var interactionInProgress = false
     private var earliestPresentationTime: TimeInterval?
+    private var presentedSelection: String?
 
     public init(settleInterval: TimeInterval) {
         self.settleInterval = settleInterval
@@ -12,6 +13,7 @@ public struct SelectionLauncherPresentationGate {
     public mutating func interactionBegan() {
         interactionInProgress = true
         earliestPresentationTime = nil
+        presentedSelection = nil
     }
 
     public mutating func interactionEnded(at uptime: TimeInterval) {
@@ -30,5 +32,17 @@ public struct SelectionLauncherPresentationGate {
             return true
         }
         return uptime >= earliestPresentationTime
+    }
+
+    public func shouldPresentSelection(_ selection: String) -> Bool {
+        presentedSelection != selection
+    }
+
+    public mutating func recordPresentedSelection(_ selection: String) {
+        presentedSelection = selection
+    }
+
+    public mutating func clearPresentedSelection() {
+        presentedSelection = nil
     }
 }

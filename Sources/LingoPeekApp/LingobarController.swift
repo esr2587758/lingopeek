@@ -37,7 +37,6 @@ final class LingobarController: NSObject, NSWindowDelegate {
     private var selectionEventMonitor: Any?
     private var selectionPresentationGate: SelectionLauncherPresentationGate
     private var emptySelectionPollCount = 0
-    private var lastPresentedLauncherSelection: String?
     private var isPositioningProgrammatically = false
     private let appUpdater: AppUpdater?
 
@@ -332,7 +331,7 @@ final class LingobarController: NSObject, NSWindowDelegate {
         }
 
         emptySelectionPollCount = 0
-        guard lastPresentedLauncherSelection != selection else {
+        guard selectionPresentationGate.shouldPresentSelection(selection) else {
             return
         }
         presentLauncher(selection: selection, sourceAppName: frontmostSourceAppName())
@@ -341,21 +340,22 @@ final class LingobarController: NSObject, NSWindowDelegate {
     private func handleMissingSelection() {
         guard viewModel.mode == .launcher else {
             emptySelectionPollCount = 0
-            lastPresentedLauncherSelection = nil
             return
         }
         emptySelectionPollCount += 1
         if emptySelectionPollCount >= 2 {
-            hideSelectionLauncher()
+            hideSelectionLauncher(clearingPresentedSelection: false)
         }
     }
 
-    private func hideSelectionLauncher() {
+    private func hideSelectionLauncher(clearingPresentedSelection: Bool = true) {
         if viewModel.mode == .launcher {
             panel?.orderOut(nil)
         }
         emptySelectionPollCount = 0
-        lastPresentedLauncherSelection = nil
+        if clearingPresentedSelection {
+            selectionPresentationGate.clearPresentedSelection()
+        }
     }
 
     private var isLingoPeekFrontmost: Bool {
@@ -363,7 +363,7 @@ final class LingobarController: NSObject, NSWindowDelegate {
     }
 
     private func presentLauncher(selection: String, sourceAppName: String) {
-        lastPresentedLauncherSelection = selection
+        selectionPresentationGate.recordPresentedSelection(selection)
         viewModel.presentSelectionLauncher(selection: selection, sourceAppName: sourceAppName)
         let panel = ensurePanel()
         panel.setContentSize(contentSize)

@@ -2889,6 +2889,40 @@ func checkIssue15CustomActionSourceGate() throws {
     )
 }
 
+func checkLingobarShadowCompositionSourceGate() throws {
+    let root = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+    let controllerSource = try String(
+        contentsOf: root.appending(path: "Sources/LingoPeekApp/LingobarController.swift"),
+        encoding: .utf8
+    )
+    let rootViewSource = try String(
+        contentsOf: root.appending(path: "Sources/LingoPeekApp/LingobarRootView.swift"),
+        encoding: .utf8
+    )
+    let styleSource = try String(
+        contentsOf: root.appending(path: "Sources/LingobarUI/Style.swift"),
+        encoding: .utf8
+    )
+    let ensurePanelSource = try sourceRegion(
+        controllerSource,
+        from: "private func ensurePanel() -> NSPanel",
+        to: "private var contentSize: NSSize"
+    )
+    try check(
+        ensurePanelSource.contains("panel.hasShadow = false"),
+        "transparent Lingobar panel should not stack a rectangular system window shadow"
+    )
+    try check(
+        !rootViewSource.contains(".lingobarShadow") &&
+            !rootViewSource.contains("func lingobarShadow"),
+        "Lingobar surfaces should not cast shadows beyond the transparent panel boundary"
+    )
+    try check(
+        !styleSource.contains("static let lingoShadow"),
+        "Lingobar styles should not retain an unused outer-shadow token"
+    )
+}
+
 do {
     try checkLocalLanguageEngine()
     try checkLanguageActionKeyboardShortcuts()
@@ -2921,6 +2955,7 @@ do {
     try checkSelectionLauncherPresentationGate()
     try checkSelectionPermissionSourceGate()
     try checkIssue15CustomActionSourceGate()
+    try checkLingobarShadowCompositionSourceGate()
     try checkPhraseStore()
     try checkLingobarHubShellSourceGate()
     try checkLingobarPanelSpaceBehaviorSourceGate()

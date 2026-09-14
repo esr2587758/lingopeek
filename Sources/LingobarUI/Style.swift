@@ -15,7 +15,6 @@ public extension Color {
     static let lingoPlaceholder = Color.white.opacity(0.38)
     static let lingoChip = Color.white.opacity(0.06)
     static let lingoChipHover = Color.white.opacity(0.11)
-    static let lingoShadow = Color.black.opacity(0.75)
     static let lingoOuterStroke = Color.white.opacity(0.06)
 
     static let lingoPanel = lingoGlass

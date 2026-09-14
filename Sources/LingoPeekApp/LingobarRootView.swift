@@ -130,7 +130,6 @@ struct LingobarRootView: View {
         }
         .clipShape(surfaceShape)
         .overlay(surfaceBorder)
-        .lingobarShadow()
     }
 
     private var selectionPill: some View {
@@ -198,7 +197,6 @@ struct LingobarRootView: View {
         .frame(height: 44)
         .background(pillBackground)
         .overlay(pillBorder)
-        .lingobarShadow(pinned: viewModel.isPinned)
     }
 
     private var selectionLauncher: some View {
@@ -237,7 +235,6 @@ struct LingobarRootView: View {
             }
         }
         .overlay(pillBorder)
-        .lingobarShadow()
     }
 
     private var inputPill: some View {
@@ -324,7 +321,6 @@ struct LingobarRootView: View {
             }
         }
         .overlay(pillBorder)
-        .lingobarShadow()
     }
 
     private var inputPlaceholder: String {
@@ -342,7 +338,6 @@ struct LingobarRootView: View {
         .background(surfaceBackground)
         .clipShape(surfaceShape)
         .overlay(surfaceBorder)
-        .lingobarShadow(pinned: viewModel.isPinned)
         .frame(maxWidth: .infinity)
     }
     private func resultPanel(showActionBar: Bool) -> some View {
@@ -373,7 +368,6 @@ struct LingobarRootView: View {
         .background(surfaceBackground)
         .clipShape(surfaceShape)
         .overlay(surfaceBorder)
-        .lingobarShadow(pinned: viewModel.isPinned)
         .frame(maxWidth: .infinity)
     }
 
@@ -392,7 +386,6 @@ struct LingobarRootView: View {
         .background(surfaceBackground)
         .clipShape(surfaceShape)
         .overlay(surfaceBorder)
-        .lingobarShadow(pinned: viewModel.isPinned)
         .frame(maxWidth: .infinity)
     }
 
@@ -557,7 +550,6 @@ struct LingobarRootView: View {
         .background(surfaceBackground)
         .clipShape(surfaceShape)
         .overlay(surfaceBorder)
-        .lingobarShadow()
     }
 
     private var followUpHeader: some View {
@@ -1808,16 +1800,6 @@ struct LingobarRootView: View {
 }
 
 private extension View {
-    func lingobarShadow(radius: CGFloat = 35, y: CGFloat = 30, pinned: Bool = false) -> some View {
-        self
-            .shadow(
-                color: pinned ? Color.black.opacity(0.70) : Color.lingoShadow,
-                radius: pinned ? 30 : radius,
-                x: 0,
-                y: pinned ? 24 : y
-            )
-    }
-
     func hoverChrome(
         fill: Color,
         hoverFill: Color,

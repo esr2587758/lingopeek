@@ -12,7 +12,6 @@ struct LingobarRootView: View {
 
     @ObservedObject var viewModel: LingobarViewModel
     @State private var inputHasMarkedText = false
-    @State private var activeResultTextSelection: ResultTextSelection?
     var onClose: () -> Void = {}
     var onOpenSettings: () -> Void = {}
     var onOpenAccessibility: () -> Void = {}
@@ -41,15 +40,6 @@ struct LingobarRootView: View {
             alignment: .topLeading
         )
         .onExitCommand(perform: onClose)
-        .onChange(of: viewModel.mode) { _, _ in
-            activeResultTextSelection = nil
-        }
-        .onChange(of: viewModel.action) { _, _ in
-            activeResultTextSelection = nil
-        }
-        .onChange(of: viewModel.result) { _, _ in
-            activeResultTextSelection = nil
-        }
         .animation(.easeOut(duration: 0.18), value: viewModel.isFollowUpOpen)
         .environment(\.colorScheme, .dark)
     }
@@ -924,31 +914,16 @@ struct LingobarRootView: View {
 
     private func selectableText(
         _ text: String,
-        id: String,
         size: CGFloat,
         weight: NSFont.Weight = .regular,
         color: NSColor,
         lineSpacing: CGFloat = 0
     ) -> some View {
-        SelectableResultText(
-            sourceID: "\(viewModel.action.id)-\(id)",
+        SelectableTextView(
             text: text,
             font: .systemFont(ofSize: size, weight: weight),
             textColor: color,
-            lineSpacing: lineSpacing,
-            activeSelection: $activeResultTextSelection,
-            onCopy: { selectedText in
-                viewModel.copyInlineSelection(selectedText)
-                activeResultTextSelection = nil
-            },
-            onWake: { selectedText in
-                viewModel.reopenInlineSelection(selectedText)
-                activeResultTextSelection = nil
-            },
-            onCollect: { selectedText in
-                _ = viewModel.collectInlineSelection(selectedText)
-                activeResultTextSelection = nil
-            }
+            lineSpacing: lineSpacing
         )
     }
 
@@ -1028,7 +1003,6 @@ struct LingobarRootView: View {
 
     private func collect(_ fragment: LingobarCollectionFragment) {
         _ = viewModel.collectFragment(fragment)
-        activeResultTextSelection = nil
     }
 
     private func collectableBlock<Content: View>(
@@ -1058,7 +1032,6 @@ struct LingobarRootView: View {
                     ) {
                         selectableText(
                             viewModel.result.summary,
-                            id: "translate-summary",
                             size: 16,
                             color: .lingoTextColor,
                             lineSpacing: 4
@@ -1083,7 +1056,6 @@ struct LingobarRootView: View {
             if viewModel.result.title == "出错" {
                 selectableText(
                     viewModel.result.summary,
-                    id: "grammar-error-summary",
                     size: 15,
                     color: .lingoTextColor,
                     lineSpacing: 3
@@ -1128,10 +1100,10 @@ struct LingobarRootView: View {
                 .foregroundStyle(Color.lingoSubtle)
             VStack(spacing: 0) {
                 if !viewModel.result.summary.isEmpty {
-                    exampleItem(index: 1, text: viewModel.result.summary, id: "examples-summary")
+                    exampleItem(index: 1, text: viewModel.result.summary)
                 }
                 ForEach(Array(viewModel.result.rows.enumerated()), id: \.element.label) { index, row in
-                    exampleItem(index: index + 2, text: row.value, id: "examples-\(index)-\(row.label)")
+                    exampleItem(index: index + 2, text: row.value)
                 }
             }
         case .pronounce:
@@ -1153,14 +1125,12 @@ struct LingobarRootView: View {
                     VStack(alignment: .leading, spacing: 4) {
                         selectableText(
                             pronounceTitle,
-                            id: "pronounce-title",
                             size: 19,
                             weight: .semibold,
                             color: .lingoTextColor
                         )
                         selectableText(
                             viewModel.result.summary,
-                            id: "pronounce-summary",
                             size: 14,
                             color: .lingoAccentTextColor
                         )
@@ -1175,7 +1145,6 @@ struct LingobarRootView: View {
         case .copy, .collect:
             selectableText(
                 viewModel.result.summary,
-                id: "utility-summary",
                 size: 15,
                 color: .lingoTextColor,
                 lineSpacing: 3
@@ -1183,7 +1152,6 @@ struct LingobarRootView: View {
         case nil:
             selectableText(
                 viewModel.result.summary,
-                id: "custom-summary",
                 size: 15,
                 color: .lingoTextColor,
                 lineSpacing: 3
@@ -1212,7 +1180,6 @@ struct LingobarRootView: View {
                     .frame(width: 68, alignment: .leading)
                 selectableText(
                     row.value,
-                    id: "row-\(row.label)",
                     size: 12,
                     color: .lingoMutedColor,
                     lineSpacing: 2
@@ -1348,7 +1315,6 @@ struct LingobarRootView: View {
             HStack(alignment: .firstTextBaseline, spacing: 10) {
                 selectableText(
                     title,
-                    id: "key-card-title",
                     size: 14,
                     weight: .semibold,
                     color: .lingoAccentTextColor
@@ -1381,7 +1347,6 @@ struct LingobarRootView: View {
                 VStack(alignment: .leading, spacing: 2) {
                     selectableText(
                         row.value,
-                        id: "grammar-\(row.label)",
                         size: 13.5,
                         weight: .medium,
                         color: .lingoTextColor
@@ -1416,7 +1381,6 @@ struct LingobarRootView: View {
                     .frame(width: 52, alignment: .leading)
                 selectableText(
                     row.value,
-                    id: "rewrite-\(row.label)",
                     size: 13.5,
                     color: .lingoMutedColor,
                     lineSpacing: 2
@@ -1440,7 +1404,6 @@ struct LingobarRootView: View {
                 .foregroundStyle(Color.lingoAccentText)
             selectableText(
                 rewritePrimaryText,
-                id: "rewrite-summary",
                 size: 15,
                 weight: .semibold,
                 color: .lingoTextColor,
@@ -1520,7 +1483,6 @@ struct LingobarRootView: View {
                     .background(Color.lingoAccent.opacity(0.12), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
                 selectableText(
                     row.value,
-                    id: "translate-\(row.label)",
                     size: 15,
                     color: .lingoTextColor,
                     lineSpacing: 3
@@ -1537,7 +1499,7 @@ struct LingobarRootView: View {
         }
     }
 
-    private func exampleItem(index: Int, text: String, id: String) -> some View {
+    private func exampleItem(index: Int, text: String) -> some View {
         collectableBlock(
             LingobarCollectionFragment(
                 title: text,
@@ -1554,7 +1516,6 @@ struct LingobarRootView: View {
                     .background(Color.lingoChip, in: Circle())
                 selectableText(
                     text,
-                    id: id,
                     size: 14,
                     color: .lingoTextColor,
                     lineSpacing: 2
@@ -1924,12 +1885,6 @@ private struct LingobarSpinner: View {
     }
 }
 
-private struct ResultTextSelection: Equatable {
-    var sourceID: String
-    var text: String
-    var anchor: CGPoint
-}
-
 private struct CollectableResultBlock<Content: View>: View {
     var fragment: LingobarCollectionFragment
     var onCollect: (LingobarCollectionFragment) -> Void
@@ -1983,127 +1938,11 @@ private struct CollectableResultBlock<Content: View>: View {
     }
 }
 
-private struct SelectableResultText: View {
-    var sourceID: String
-    var text: String
-    var font: NSFont
-    var textColor: NSColor
-    var lineSpacing: CGFloat
-    @Binding var activeSelection: ResultTextSelection?
-    var onCopy: (String) -> Void
-    var onWake: (String) -> Void
-    var onCollect: (String) -> Void
-
-    private var selectedText: String? {
-        guard activeSelection?.sourceID == sourceID else {
-            return nil
-        }
-        return activeSelection?.text
-    }
-
-    private var selectionAnchor: CGPoint? {
-        guard activeSelection?.sourceID == sourceID else {
-            return nil
-        }
-        return activeSelection?.anchor
-    }
-
-    var body: some View {
-        SelectableTextView(
-            text: text,
-            font: font,
-            textColor: textColor,
-            lineSpacing: lineSpacing
-        ) { selection, anchor in
-            if selection.isEmpty {
-                if activeSelection?.sourceID == sourceID {
-                    activeSelection = nil
-                }
-            } else {
-                activeSelection = ResultTextSelection(sourceID: sourceID, text: selection, anchor: anchor)
-            }
-        }
-        .overlay(alignment: .topLeading) {
-            GeometryReader { proxy in
-                if let selectedText, let selectionAnchor {
-                    InlineSelectionToolbar(
-                        selectedText: selectedText,
-                        onCopy: onCopy,
-                        onWake: onWake,
-                        onCollect: onCollect
-                    )
-                    .position(toolbarPosition(for: selectionAnchor, in: proxy.size))
-                    .transition(.opacity.combined(with: .scale(scale: 0.96)))
-                }
-            }
-        }
-        .animation(.easeOut(duration: 0.14), value: selectedText)
-    }
-
-    private func toolbarPosition(for anchor: CGPoint, in size: CGSize) -> CGPoint {
-        let toolbarWidth: CGFloat = 86
-        let toolbarHeight: CGFloat = 30
-        let preferredX = anchor.x + toolbarWidth / 2 + 8
-        let preferredY = anchor.y + toolbarHeight / 2 + 10
-        return CGPoint(
-            x: min(max(preferredX, toolbarWidth / 2), max(toolbarWidth / 2, size.width - toolbarWidth / 2)),
-            y: min(max(preferredY, toolbarHeight / 2), max(toolbarHeight / 2, size.height - toolbarHeight / 2))
-        )
-    }
-}
-
-private struct InlineSelectionToolbar: View {
-    var selectedText: String
-    var onCopy: (String) -> Void
-    var onWake: (String) -> Void
-    var onCollect: (String) -> Void
-
-    var body: some View {
-        HStack(spacing: 2) {
-            toolbarButton(systemName: "doc.on.doc", help: "复制") {
-                onCopy(selectedText)
-            }
-            toolbarButton(systemName: "sparkles", help: "用选中文本唤醒 Lingobar", foreground: Color.lingoAccentText) {
-                onWake(selectedText)
-            }
-            toolbarButton(systemName: "star", help: "收藏") {
-                onCollect(selectedText)
-            }
-        }
-        .padding(2)
-        .background(Color.lingoGlass2, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-        .shadow(color: Color.black.opacity(0.20), radius: 8, y: 4)
-    }
-
-    private func toolbarButton(
-        systemName: String,
-        help: String,
-        foreground: Color = Color.lingoMuted,
-        action: @escaping () -> Void
-    ) -> some View {
-        Button(action: action) {
-            Image(systemName: systemName)
-                .font(.system(size: 12.5, weight: .semibold))
-                .frame(width: 26, height: 26)
-                .contentShape(Rectangle())
-                .hoverChrome(
-                    fill: Color.clear,
-                    hoverFill: Color.lingoChipHover,
-                    cornerRadius: 6
-                )
-        }
-        .buttonStyle(.plain)
-        .foregroundStyle(foreground)
-        .help(help)
-    }
-}
-
 private struct SelectableTextView: NSViewRepresentable {
     var text: String
     var font: NSFont
     var textColor: NSColor
     var lineSpacing: CGFloat
-    var onSelectionChanged: (String, CGPoint) -> Void
 
     func makeCoordinator() -> Coordinator {
         Coordinator(self)
@@ -2111,7 +1950,6 @@ private struct SelectableTextView: NSViewRepresentable {
 
     func makeNSView(context: Context) -> LingobarSelectableNSTextView {
         let textView = LingobarSelectableNSTextView(frame: .zero)
-        textView.delegate = context.coordinator
         textView.drawsBackground = false
         textView.isEditable = false
         textView.isSelectable = true
@@ -2181,47 +2019,11 @@ private struct SelectableTextView: NSViewRepresentable {
     }
 
     @MainActor
-    final class Coordinator: NSObject, NSTextViewDelegate {
+    final class Coordinator: NSObject {
         var parent: SelectableTextView
 
         init(_ parent: SelectableTextView) {
             self.parent = parent
-        }
-
-        func textViewDidChangeSelection(_ notification: Notification) {
-            guard let textView = notification.object as? NSTextView else {
-                return
-            }
-            let selectedRange = textView.selectedRange()
-            guard selectedRange.length > 0,
-                  selectedRange.location != NSNotFound,
-                  NSMaxRange(selectedRange) <= (textView.string as NSString).length else {
-                parent.onSelectionChanged("", .zero)
-                return
-            }
-            let selectedText = (textView.string as NSString)
-                .substring(with: selectedRange)
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-            parent.onSelectionChanged(selectedText, selectionAnchor(in: textView, selectedRange: selectedRange))
-        }
-
-        private func selectionAnchor(in textView: NSTextView, selectedRange: NSRange) -> CGPoint {
-            guard let layoutManager = textView.layoutManager,
-                  let textContainer = textView.textContainer else {
-                return CGPoint(x: textView.bounds.midX, y: textView.bounds.midY)
-            }
-
-            let glyphRange = layoutManager.glyphRange(
-                forCharacterRange: selectedRange,
-                actualCharacterRange: nil
-            )
-            layoutManager.ensureLayout(for: textContainer)
-            var selectionRect = layoutManager.boundingRect(forGlyphRange: glyphRange, in: textContainer)
-            selectionRect.origin.x += textView.textContainerOrigin.x
-            selectionRect.origin.y += textView.textContainerOrigin.y
-
-            let y = textView.isFlipped ? selectionRect.midY : textView.bounds.height - selectionRect.midY
-            return CGPoint(x: selectionRect.maxX, y: y)
         }
 
         func applyContent(to textView: NSTextView) {

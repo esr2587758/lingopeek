@@ -1371,17 +1371,6 @@ final class LingobarViewModel: ObservableObject {
         status = "已复制"
     }
 
-    func copyInlineSelection(_ text: String) {
-        let selectedText = normalizedInlineSelection(text)
-        guard !selectedText.isEmpty else {
-            return
-        }
-        recentCollectedPhraseID = nil
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(selectedText, forType: .string)
-        status = "已复制选中文本"
-    }
-
     private func configuredDefaultSelectionAction(for selection: String) -> LingobarActionDescriptor {
         let builtInDefault = LanguageAction.defaultSelectionAction(for: selection)
         let configuredID = builtInDefault == .rewrite
@@ -1530,22 +1519,6 @@ final class LingobarViewModel: ObservableObject {
         loadingStartedAt = nil
         status = message
         onLayoutChanged?()
-    }
-
-    @discardableResult
-    func collectInlineSelection(_ text: String) -> UUID? {
-        let selectedText = normalizedInlineSelection(text)
-        guard !selectedText.isEmpty else {
-            return nil
-        }
-        return collectFragment(
-            LingobarCollectionFragment(
-                title: selectedText,
-                note: "来自 \(result.title) 内容区选中文本",
-                type: "文本",
-                rows: [LingobarRow("选中文本", selectedText)]
-            )
-        )
     }
 
     func insertResult() {

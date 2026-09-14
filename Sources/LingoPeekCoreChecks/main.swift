@@ -1769,8 +1769,7 @@ func checkLingobarViewModelHistoryRecordingSourceGate() throws {
         ("grammar fixture", try sourceRegion(source, from: "func presentGrammarFixture", to: "func presentSetupGate")),
         ("setup gate", try sourceRegion(source, from: "func presentSetupGate", to: "func perform")),
         ("copy/collect actions", try sourceRegion(source, from: "func perform", to: "func submitInput")),
-        ("result copy", try sourceRegion(source, from: "func copyResult", to: "func copyInlineSelection")),
-        ("inline collection", try sourceRegion(source, from: "func collectInlineSelection", to: "func insertResult")),
+        ("result copy", try sourceRegion(source, from: "func copyResult", to: "private func configuredDefaultSelectionAction")),
         ("error result", try sourceRegion(source, from: "private func errorResult", to: "private func userFacingAIErrorMessage"))
     ]
 
@@ -2461,12 +2460,17 @@ func checkLingobarHubShellSourceGate() throws {
             collectFragmentHelper.contains("recentCollectedPhraseID = phrase.id"),
         "view model should publish the newest collected phrase id for the Hub handoff"
     )
-    let collectableResultBlock = try sourceRegion(rootViewSource, from: "private struct CollectableResultBlock", to: "private struct SelectableResultText")
+    let collectableResultBlock = try sourceRegion(rootViewSource, from: "private struct CollectableResultBlock", to: "private struct SelectableTextView")
     try check(collectableResultBlock.contains("HStack(alignment: .top"), "result collect affordances should live in a trailing layout slot")
     try check(!collectableResultBlock.contains("ZStack(alignment: .topTrailing)"), "result collect affordances should not overlay the content's top-right corner")
     try check(collectableResultBlock.contains(".frame(width: 28"), "result collect affordances should reserve a stable trailing action slot")
-    let selectableText = try sourceRegion(rootViewSource, from: "private struct SelectableResultText", to: "private struct InlineSelectionToolbar")
-    try check(selectableText.contains("anchor.y + toolbarHeight / 2 + 10"), "inline selection toolbar should appear below the selected text instead of colliding with trailing actions")
+    try check(
+        rootViewSource.contains("private struct SelectableTextView") &&
+            !rootViewSource.contains("private struct InlineSelectionToolbar") &&
+            !rootViewSource.contains("activeResultTextSelection") &&
+            controllerSource.contains("guard !isLingoPeekFrontmost else"),
+        "selecting text inside Lingobar should keep native selection without showing an internal action bubble"
+    )
     let grammarPanelSource = try String(
         contentsOf: root.appending(path: "Sources/LingobarUI/GrammarResultPanel.swift"),
         encoding: .utf8

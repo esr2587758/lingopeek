@@ -5,7 +5,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var appUpdater: AppUpdater?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        if ProcessInfo.processInfo.environment["LINGOPEEK_UI_TEST_RESET_SETTINGS"] == "1" {
+        if AppSettings.usesIsolatedUITestData,
+           ProcessInfo.processInfo.environment["LINGOPEEK_UI_TEST_RESET_SETTINGS"] == "1" {
             AppSettings.resetForUITesting()
         }
 
@@ -15,14 +16,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         let environment = ProcessInfo.processInfo.environment
+        if environment["LINGOPEEK_UI_TEST_REPORT_AX_TRUST"] == "1", AppSettings.usesIsolatedUITestData {
+            fputs("Desktop QA accessibility trusted: \(AppSettings.isAccessibilityPermissionGranted)\n", stderr)
+        }
         let openSettingsOnLaunch = environment["LINGOPEEK_OPEN_SETTINGS"] == "1"
         let openHubOnLaunch = environment["LINGOPEEK_OPEN_HUB"] == "1"
         let hubLaunchSection = LingobarHubSection(rawValue: environment["LINGOPEEK_OPEN_HUB_SECTION"] ?? "")
         let uiTestMode = ProcessInfo.processInfo.environment["LINGOPEEK_UI_TEST_MODE"] == "1"
         let launchHubSection = openSettingsOnLaunch
             ? LingobarHubSection.settings
-            : (openHubOnLaunch ? (hubLaunchSection ?? .collection) : nil)
-        NSApp.setActivationPolicy(openSettingsOnLaunch || openHubOnLaunch || uiTestMode ? .regular : .accessory)
+            : (openHubOnLaunch || AppSettings.isLearningPreview ? (hubLaunchSection ?? .home) : nil)
+        NSApp.setActivationPolicy(launchHubSection != nil || uiTestMode ? .regular : .accessory)
         let appUpdater = AppUpdater()
         self.appUpdater = appUpdater
         controller = LingobarController(appUpdater: appUpdater)
@@ -31,6 +35,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationWillTerminate(_ notification: Notification) {
         controller?.stop()
+        AppSettings.isolatedPasteboard?.releaseGlobally()
     }
 
     @MainActor

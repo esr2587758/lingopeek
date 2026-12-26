@@ -5,18 +5,28 @@ import SwiftUI
 
 @MainActor
 final class LingobarHubWindowController {
-    private let state = LingobarHubState()
+    private let state: LingobarHubState
     private var window: LingobarHubWindow?
     private let onRelaunch: (LingobarHubLibraryItem) -> Void
+    private let onPreviewSelection: ((String) -> Void)?
 
-    init(onRelaunch: @escaping (LingobarHubLibraryItem) -> Void) {
+    init(
+        learning: LearningSharedData,
+        onRelaunch: @escaping (LingobarHubLibraryItem) -> Void,
+        onDeleteLearningContent: @escaping (String?) -> Void,
+        onPreviewSelection: ((String) -> Void)? = nil
+    ) {
+        state = LingobarHubState(learning: learning)
+        state.onDeleteLearningContent = onDeleteLearningContent
         self.onRelaunch = onRelaunch
+        self.onPreviewSelection = onPreviewSelection
     }
 
     func show(
-        section: LingobarHubSection = .collection,
+        section: LingobarHubSection = .home,
         selectedCollectionID: UUID? = nil,
-        selectedHistoryID: UUID? = nil
+        selectedHistoryID: UUID? = nil,
+        selectedCorpusID: UUID? = nil
     ) {
         state.selectedSection = section
         if let selectedCollectionID {
@@ -25,11 +35,10 @@ final class LingobarHubWindowController {
             state.selectedCollectionID = selectedCollectionID
         }
         state.selectedHistoryID = selectedHistoryID
+        state.selectedCorpusID = selectedCorpusID
         state.refresh()
         let window = ensureWindow()
-        window.setContentSize(LingobarHubWindow.hubSize)
         NSApp.activate(ignoringOtherApps: true)
-        window.center()
         window.makeKeyAndOrderFront(nil)
         window.makeMain()
     }
@@ -43,11 +52,20 @@ final class LingobarHubWindowController {
             return window
         }
 
+        let screenSize = NSScreen.main?.visibleFrame.size ?? LingobarHubWindow.hubSize
+        let initialSize = NSSize(
+            width: min(screenSize.width, LingobarHubWindow.hubSize.width),
+            height: min(screenSize.height, LingobarHubWindow.hubSize.height)
+        )
         let window = LingobarHubWindow(
-            contentRect: NSRect(origin: .zero, size: LingobarHubWindow.hubSize),
-            styleMask: [.borderless],
+            contentRect: NSRect(origin: .zero, size: initialSize),
+            styleMask: [.borderless, .resizable],
             backing: .buffered,
             defer: false
+        )
+        window.contentMinSize = NSSize(
+            width: min(initialSize.width, 760),
+            height: min(initialSize.height, 570)
         )
         window.isReleasedWhenClosed = false
         window.backgroundColor = .clear
@@ -66,14 +84,17 @@ final class LingobarHubWindowController {
                     self?.close()
                 },
                 onOpenAccessibility: { [weak self] in
+                    guard !AppSettings.usesIsolatedUITestData else { return }
                     Self.openAccessibilitySettings()
                     self?.state.refreshSettings()
                 },
                 onRelaunch: { [weak self] item in
                     self?.onRelaunch(item)
-                }
+                },
+                onPreviewSelection: onPreviewSelection
             )
         )
+        window.center()
         self.window = window
         return window
     }
@@ -87,7 +108,6 @@ final class LingobarHubWindowController {
 
 private final class LingobarHubWindow: NSWindow {
     static let hubSize = NSSize(width: 920, height: 624)
-    static let sidebarWidth: CGFloat = 188
 
     var onCancel: (() -> Void)?
 

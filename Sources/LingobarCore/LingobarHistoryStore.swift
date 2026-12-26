@@ -63,6 +63,8 @@ public struct LingobarHistoryRecord: Identifiable, Equatable, Codable, Sendable 
     public var isSaved: Bool
     public var createdAt: Date
     public var updatedAt: Date
+    /// New snapshots use the lookup ledger to establish encounters. Older records omit this field.
+    public var usesLearningLookupLedger: Bool?
 
     public init(
         id: UUID = UUID(),
@@ -80,7 +82,8 @@ public struct LingobarHistoryRecord: Identifiable, Equatable, Codable, Sendable 
         resultSnapshots: [String: LingobarStoredResultSnapshot] = [:],
         isSaved: Bool = false,
         createdAt: Date = Date(),
-        updatedAt: Date? = nil
+        updatedAt: Date? = nil,
+        usesLearningLookupLedger: Bool? = nil
     ) {
         let resolvedActionID = actionID ?? action.actionID
         let resolvedActionTitle = actionTitle ?? action.title
@@ -111,6 +114,7 @@ public struct LingobarHistoryRecord: Identifiable, Equatable, Codable, Sendable 
         self.isSaved = isSaved
         self.createdAt = createdAt
         self.updatedAt = updatedAt ?? createdAt
+        self.usesLearningLookupLedger = usesLearningLookupLedger
     }
 
     enum CodingKeys: String, CodingKey {
@@ -129,6 +133,7 @@ public struct LingobarHistoryRecord: Identifiable, Equatable, Codable, Sendable 
         case isSaved
         case createdAt
         case updatedAt
+        case usesLearningLookupLedger
     }
 
     public init(from decoder: Decoder) throws {
@@ -157,7 +162,8 @@ public struct LingobarHistoryRecord: Identifiable, Equatable, Codable, Sendable 
             resultSnapshots: resultSnapshots,
             isSaved: try container.decodeIfPresent(Bool.self, forKey: .isSaved) ?? false,
             createdAt: createdAt,
-            updatedAt: try container.decodeIfPresent(Date.self, forKey: .updatedAt) ?? createdAt
+            updatedAt: try container.decodeIfPresent(Date.self, forKey: .updatedAt) ?? createdAt,
+            usesLearningLookupLedger: try container.decodeIfPresent(Bool.self, forKey: .usesLearningLookupLedger)
         )
     }
 
@@ -266,7 +272,8 @@ public struct LingobarHistoryRecord: Identifiable, Equatable, Codable, Sendable 
             resultSnapshots: snapshots,
             isSaved: isSaved || newer.isSaved || markSaved,
             createdAt: createdAt,
-            updatedAt: max(updatedAt, newer.updatedAt)
+            updatedAt: max(updatedAt, newer.updatedAt),
+            usesLearningLookupLedger: usesLearningLookupLedger
         )
     }
 
@@ -291,7 +298,8 @@ public struct LingobarHistoryRecord: Identifiable, Equatable, Codable, Sendable 
             resultSnapshots: snapshots,
             isSaved: isSaved || older.isSaved,
             createdAt: min(createdAt, older.createdAt),
-            updatedAt: max(updatedAt, older.updatedAt)
+            updatedAt: max(updatedAt, older.updatedAt),
+            usesLearningLookupLedger: createdAt <= older.createdAt ? usesLearningLookupLedger : older.usesLearningLookupLedger
         )
     }
 

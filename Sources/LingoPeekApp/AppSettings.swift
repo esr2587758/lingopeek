@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 import LingobarCore
 import ApplicationServices
@@ -32,6 +33,8 @@ enum AppSettings {
 
     static let defaultModel = LingobarAIProvider.openAICompatible.defaultModel
     static let defaultBaseURL = LingobarAIProvider.openAICompatible.defaultBaseURLString
+    static let aiSendingDescription = "运行翻译等动作时发送原文。追问输入框会显示发送范围。"
+    static let localHistoryDescription = "完成语言动作后，原文和结果自动保存在本机历史中。"
 
     static var aiProvider: LingobarAIProvider {
         let rawValue = UserDefaults.standard.string(forKey: aiProviderKey) ?? ""
@@ -39,6 +42,7 @@ enum AppSettings {
     }
 
     static var model: String {
+        if isLearningPreview { return "learning-preview" }
         let env = firstNonEmpty(
             ProcessInfo.processInfo.environment["AI_MODEL"],
             ProcessInfo.processInfo.environment["DEEPSEEK_MODEL"]
@@ -48,6 +52,7 @@ enum AppSettings {
     }
 
     static var baseURLString: String {
+        if isLearningPreview { return "https://learning-preview.invalid/v1" }
         let env = firstNonEmpty(
             ProcessInfo.processInfo.environment["AI_BASE_URL"],
             ProcessInfo.processInfo.environment["DEEPSEEK_BASE_URL"]
@@ -57,11 +62,12 @@ enum AppSettings {
     }
 
     static var apiToken: String {
+        if isLearningPreview { return "offline-preview" }
         let env = firstNonEmpty(
             ProcessInfo.processInfo.environment["AI_API_TOKEN"],
             ProcessInfo.processInfo.environment["DEEPSEEK_API_KEY"]
         )
-        return firstNonEmpty(env, LocalTokenStore.readToken())
+        return env.isEmpty && !usesIsolatedUITestData ? firstNonEmpty(LocalTokenStore.readToken()) : env
     }
 
     static var aiConfiguration: AIProviderConfiguration {
@@ -82,6 +88,7 @@ enum AppSettings {
     }
 
     static var uiTestBypassesSetupGate: Bool {
+        if isLearningPreview { return true }
         let environment = ProcessInfo.processInfo.environment
         if firstNonEmpty(environment["LINGOPEEK_UI_TEST_BYPASS_SETUP"]) == "1" {
             return true
@@ -109,6 +116,58 @@ enum AppSettings {
 
     static var usesGrammarFixture: Bool {
         firstNonEmpty(ProcessInfo.processInfo.environment["LINGOPEEK_GRAMMAR_FIXTURE"]) == "1"
+    }
+
+    private static var uiTestDataDirectory: URL? {
+        let environment = ProcessInfo.processInfo.environment
+        guard environment["LINGOPEEK_UI_TEST_MODE"] == "1",
+              let path = environment["LINGOPEEK_UI_TEST_DATA_DIRECTORY"], path.hasPrefix("/") else {
+            return nil
+        }
+        return URL(fileURLWithPath: path, isDirectory: true)
+    }
+
+    static var usesIsolatedUITestData: Bool {
+        uiTestDataDirectory != nil || isLearningPreview
+    }
+
+    static var usesLiveDesktopInputInUITests: Bool {
+        uiTestDataDirectory != nil && !isLearningPreview
+            && ProcessInfo.processInfo.environment["LINGOPEEK_UI_TEST_LIVE_DESKTOP"] == "1"
+    }
+
+    static var allowsDesktopInput: Bool {
+        !usesIsolatedUITestData || usesLiveDesktopInputInUITests
+    }
+
+    @MainActor
+    static let isolatedPasteboard: NSPasteboard? = {
+        guard uiTestDataDirectory != nil,
+              ProcessInfo.processInfo.environment["LINGOPEEK_UI_TEST_NAMED_PASTEBOARD"] == "1" else { return nil }
+        return NSPasteboard.withUniqueName()
+    }()
+
+    @MainActor
+    static var actionPasteboard: NSPasteboard {
+        isolatedPasteboard ?? .general
+    }
+
+    static var isLearningPreview: Bool {
+        Bundle.main.object(forInfoDictionaryKey: "LingoPeekLearningPreview") as? Bool == true
+    }
+
+    static var learningDataDirectory: URL {
+        if let uiTestDataDirectory { return uiTestDataDirectory }
+        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
+        return base.appending(path: isLearningPreview ? "LingoPeek Learning Preview" : "LingoPeek", directoryHint: .isDirectory)
+    }
+
+    static func makePhraseStore() -> PhraseStore {
+        PhraseStore(fileURL: learningDataDirectory.appending(path: "phrases.json"))
+    }
+
+    static func makeHistoryStore() -> LingobarHistoryStore {
+        LingobarHistoryStore(fileURL: learningDataDirectory.appending(path: "history.json"))
     }
 
     static var accessibilityRuntimeIdentityNote: String {
@@ -266,7 +325,7 @@ enum AppSettings {
     }
 
     static var autoReadClipboard: Bool {
-        bool(forKey: autoReadClipboardKey, defaultValue: false)
+        allowsDesktopInput && bool(forKey: autoReadClipboardKey, defaultValue: false)
     }
 
     static var actionOrder: [LanguageAction] {
@@ -363,11 +422,13 @@ enum AppSettings {
     }
 
     static func saveAPIToken(_ token: String) {
+        guard !usesIsolatedUITestData else { return }
         LocalTokenStore.saveToken(token)
         postSettingsDidChange()
     }
 
     static func deleteAPIToken() {
+        guard !usesIsolatedUITestData else { return }
         LocalTokenStore.deleteToken()
         postSettingsDidChange()
     }
@@ -496,7 +557,7 @@ enum AppSettings {
             selectionHotKeyModifiersKey
         ]
         keys.forEach { UserDefaults.standard.removeObject(forKey: $0) }
-        LocalTokenStore.deleteToken()
+        if !usesIsolatedUITestData { LocalTokenStore.deleteToken() }
     }
 
     static var isAccessibilityPermissionGranted: Bool {
@@ -507,6 +568,9 @@ enum AppSettings {
         let configuration = aiConfiguration
         guard configuration.isUsable else {
             return nil
+        }
+        if isLearningPreview {
+            return LearningSharedPreview.client(configuration: configuration)
         }
         return OpenAICompatibleClient(configuration: configuration)
     }

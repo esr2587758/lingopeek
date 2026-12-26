@@ -15,10 +15,13 @@ SPARKLE_FEED_URL="${SPARKLE_FEED_URL:-https://github.com/esr2587758/lingopeek/re
 SPARKLE_ENABLE_AUTOMATIC_CHECKS="${SPARKLE_ENABLE_AUTOMATIC_CHECKS:-true}"
 SPARKLE_AUTOMATICALLY_UPDATE="${SPARKLE_AUTOMATICALLY_UPDATE:-false}"
 SPARKLE_FRAMEWORK_PATH="${SPARKLE_FRAMEWORK_PATH:-}"
+SWIFT_SCRATCH_PATH="${SWIFT_SCRATCH_PATH:-}"
+LEARNING_PREVIEW="${LEARNING_PREVIEW:-false}"
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
-DIST_DIR="$REPO_ROOT/dist"
+DIST_DIR="${DIST_DIR:-$REPO_ROOT/dist}"
+BUILD_DIR="${SWIFT_SCRATCH_PATH:-$REPO_ROOT/.build}"
 APP_BUNDLE="$DIST_DIR/$APP_NAME.app"
 CONTENTS_DIR="$APP_BUNDLE/Contents"
 MACOS_DIR="$CONTENTS_DIR/MacOS"
@@ -41,13 +44,13 @@ find_sparkle_framework() {
   fi
 
   local found=""
-  found="$(find "$REPO_ROOT/.build/artifacts" -path "*/Sparkle.xcframework/macos*/Sparkle.framework" -type d -print -quit 2>/dev/null || true)"
+  found="$(find "$BUILD_DIR/artifacts" -path "*/Sparkle.xcframework/macos*/Sparkle.framework" -type d -print -quit 2>/dev/null || true)"
   if [[ -n "$found" ]]; then
     echo "$found"
     return
   fi
 
-  found="$(find "$REPO_ROOT/.build/artifacts" -path "*/Sparkle.framework" -type d -print -quit 2>/dev/null || true)"
+  found="$(find "$BUILD_DIR/artifacts" -path "*/Sparkle.framework" -type d -print -quit 2>/dev/null || true)"
   if [[ -n "$found" ]]; then
     echo "$found"
   fi
@@ -55,10 +58,11 @@ find_sparkle_framework() {
 
 cd "$REPO_ROOT"
 
+swift_build=(swift build --scratch-path "$BUILD_DIR" -c "$CONFIGURATION")
 echo "Building $PRODUCT_NAME ($CONFIGURATION)..."
-swift build -c "$CONFIGURATION" --product "$PRODUCT_NAME"
+"${swift_build[@]}" --product "$PRODUCT_NAME"
 
-BIN_DIR="$(swift build -c "$CONFIGURATION" --show-bin-path)"
+BIN_DIR="$("${swift_build[@]}" --show-bin-path)"
 EXECUTABLE_PATH="$BIN_DIR/$PRODUCT_NAME"
 
 if [[ ! -x "$EXECUTABLE_PATH" ]]; then
@@ -117,7 +121,10 @@ cat > "$INFO_PLIST" <<PLIST
 </plist>
 PLIST
 
-if [[ -n "$SPARKLE_PUBLIC_ED_KEY" ]]; then
+if [[ "$(plist_bool "$LEARNING_PREVIEW")" == true ]]; then
+  /usr/libexec/PlistBuddy -c "Add :LingoPeekLearningPreview bool true" "$INFO_PLIST"
+  echo "Bundling the isolated offline learning preview."
+elif [[ -n "$SPARKLE_PUBLIC_ED_KEY" ]]; then
   /usr/libexec/PlistBuddy -c "Add :SUFeedURL string $SPARKLE_FEED_URL" "$INFO_PLIST"
   /usr/libexec/PlistBuddy -c "Add :SUPublicEDKey string $SPARKLE_PUBLIC_ED_KEY" "$INFO_PLIST"
   /usr/libexec/PlistBuddy -c "Add :SUEnableAutomaticChecks bool $(plist_bool "$SPARKLE_ENABLE_AUTOMATIC_CHECKS")" "$INFO_PLIST"

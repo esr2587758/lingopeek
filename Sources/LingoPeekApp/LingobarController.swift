@@ -13,6 +13,7 @@ final class LingobarController: NSObject, NSWindowDelegate {
     private static let inputLoadingPanelSize = NSSize(width: 720, height: 287)
     private static let inputResultPanelSize = NSSize(width: 720, height: 420)
     private static let selectionPollInterval: TimeInterval = 0.15
+    private static let selectionSettleInterval: TimeInterval = 0.12
     private static let followUpPaneWidth: CGFloat = 420
     private static let followUpGap: CGFloat = 14
     private static let followUpMinimumHeight: CGFloat = 500
@@ -20,29 +21,52 @@ final class LingobarController: NSObject, NSWindowDelegate {
     private static let savedPanelOriginYKey = "Lingobar.savedPanelOriginY"
 
     private let viewModel: LingobarViewModel
+    private let learning: LearningSharedData
+    private let panelDefaults: UserDefaults
     private let selectionReader = SelectionReader()
-    private lazy var hubWindowController = LingobarHubWindowController { [weak self] item in
-        self?.presentFromHub(item)
-    }
+    private lazy var hubWindowController = LingobarHubWindowController(
+        learning: learning,
+        onRelaunch: { [weak self] item in self?.presentFromHub(item) },
+        onDeleteLearningContent: { [weak self] text in
+            guard let self, viewModel.discardLearningContent(matching: text) else { return }
+            hide()
+        },
+        onPreviewSelection: AppSettings.isLearningPreview ? { [weak self] selection in
+            self?.presentPreviewSelection(selection)
+        } : nil
+    )
     private var panel: NSPanel?
     private var statusItem: NSStatusItem?
     private var hotKeyManager: HotKeyManager?
     private var hotKeyObserver: NSObjectProtocol?
     private var settingsObserver: NSObjectProtocol?
     private var appActivationObserver: NSObjectProtocol?
+    private var workspaceActivationObserver: NSObjectProtocol?
+    private var focusReturnApplication: NSRunningApplication?
+    private weak var focusReturnWindow: NSWindow?
     private var registeredInputHotKey: LingobarHotKey?
     private var registeredSelectionHotKey: LingobarHotKey?
     private var selectionPollTimer: Timer?
     private var selectionEventMonitor: Any?
+    private var selectionPresentationGate: SelectionLauncherPresentationGate
     private var emptySelectionPollCount = 0
-    private var lastPresentedLauncherSelection: String?
     private var isPositioningProgrammatically = false
     private let appUpdater: AppUpdater?
 
-    init(appUpdater: AppUpdater? = nil) {
-        let viewModel = LingobarViewModel()
+    init(appUpdater: AppUpdater? = nil, panelDefaults: UserDefaults = .standard) {
+        let learning = LearningSharedData()
+        self.learning = learning
+        let viewModel = LingobarViewModel(
+            store: learning.phrases,
+            historyStore: learning.history,
+            learningLookupStore: learning.lookups
+        )
         self.viewModel = viewModel
         self.appUpdater = appUpdater
+        self.panelDefaults = panelDefaults
+        selectionPresentationGate = SelectionLauncherPresentationGate(
+            settleInterval: Self.selectionSettleInterval
+        )
         super.init()
         viewModel.onLayoutChanged = { [weak self] in
             self?.resizePanelForCurrentState()
@@ -50,10 +74,24 @@ final class LingobarController: NSObject, NSWindowDelegate {
     }
 
     func start(openSettingsOnLaunch: Bool = false, openHubOnLaunch: LingobarHubSection? = nil) {
+        let workspace = NSWorkspace.shared
+        rememberFocusReturnApplication(workspace.frontmostApplication)
+        workspaceActivationObserver = workspace.notificationCenter.addObserver(
+            forName: NSWorkspace.didActivateApplicationNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] notification in
+            let application = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
+            MainActor.assumeIsolated {
+                self?.rememberFocusReturnApplication(application)
+            }
+        }
         updateStatusItemVisibility()
-        hotKeyManager = HotKeyManager()
-        registerConfiguredHotKeys()
-        startSelectionPolling()
+        if AppSettings.allowsDesktopInput {
+            hotKeyManager = HotKeyManager()
+            registerConfiguredHotKeys()
+            startSelectionPolling()
+        }
         hotKeyObserver = NotificationCenter.default.addObserver(
             forName: AppSettings.hotKeyDidChangeNotification,
             object: nil,
@@ -114,6 +152,12 @@ final class LingobarController: NSObject, NSWindowDelegate {
             NotificationCenter.default.removeObserver(appActivationObserver)
             self.appActivationObserver = nil
         }
+        if let workspaceActivationObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(workspaceActivationObserver)
+            self.workspaceActivationObserver = nil
+        }
+        focusReturnApplication = nil
+        focusReturnWindow = nil
         removeStatusItem()
     }
 
@@ -132,6 +176,10 @@ final class LingobarController: NSObject, NSWindowDelegate {
     }
 
     func present() {
+        if AppSettings.isLearningPreview {
+            hubWindowController.show()
+            return
+        }
         presentSelectionWorkflow(captureSelectionByCopying: true)
     }
 
@@ -153,14 +201,27 @@ final class LingobarController: NSObject, NSWindowDelegate {
             viewModel.presentSelectionLauncher(selection: selection, sourceAppName: "UI Test")
             let panel = ensurePanel()
             panel.setContentSize(contentSize)
-            positionLauncher(panel)
-            showLauncher(panel)
+            if AppSettings.usesIsolatedUITestData {
+                position(panel)
+                show(panel)
+            } else {
+                positionLauncher(panel)
+                showLauncher(panel)
+            }
             return
         }
         viewModel.present(selection: selection, sourceAppName: "UI Test")
         if LanguageAction.grammar.isAvailable(for: selection) {
             viewModel.perform(.grammar)
         }
+        let panel = ensurePanel()
+        panel.setContentSize(contentSize)
+        position(panel)
+        show(panel)
+    }
+
+    private func presentPreviewSelection(_ selection: String) {
+        viewModel.presentSelectionLauncher(selection: selection, sourceAppName: "离线示例")
         let panel = ensurePanel()
         panel.setContentSize(contentSize)
         position(panel)
@@ -217,7 +278,7 @@ final class LingobarController: NSObject, NSWindowDelegate {
             return
         }
 
-        viewModel.presentInputMode()
+        viewModel.presentInputMode(reusingVisibleSession: panel?.isVisible == true)
         let panel = ensurePanel()
         panel.setContentSize(contentSize)
         position(panel)
@@ -263,9 +324,11 @@ final class LingobarController: NSObject, NSWindowDelegate {
 
     private func startSelectionPolling() {
         stopSelectionMonitoring()
-        selectionEventMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseUp, .keyUp]) { [weak self] _ in
+        selectionEventMonitor = NSEvent.addGlobalMonitorForEvents(
+            matching: [.leftMouseDown, .leftMouseUp, .keyUp]
+        ) { [weak self] event in
             Task { @MainActor in
-                self?.pollSelectionForLauncher()
+                self?.handleSelectionEvent(event)
             }
         }
         let timer = Timer(timeInterval: Self.selectionPollInterval, repeats: true) { [weak self] _ in
@@ -275,6 +338,22 @@ final class LingobarController: NSObject, NSWindowDelegate {
         }
         RunLoop.main.add(timer, forMode: .common)
         selectionPollTimer = timer
+    }
+
+    private func handleSelectionEvent(_ event: NSEvent) {
+        switch event.type {
+        case .leftMouseDown:
+            selectionPresentationGate.interactionBegan()
+            hideSelectionLauncher()
+        case .leftMouseUp:
+            selectionPresentationGate.interactionEnded(
+                at: ProcessInfo.processInfo.systemUptime
+            )
+        case .keyUp:
+            pollSelectionForLauncher()
+        default:
+            break
+        }
     }
 
     private func stopSelectionMonitoring() {
@@ -287,6 +366,9 @@ final class LingobarController: NSObject, NSWindowDelegate {
     }
 
     private func pollSelectionForLauncher() {
+        if panel?.isVisible == true, viewModel.keepsCurrentSessionOnSelectionChange {
+            return
+        }
         guard AppSettings.triggerOnSelection,
               AppSettings.showSelectionFloatButton,
               AppSettings.setupGateStatus.requiredAction == .useLingobar else {
@@ -296,6 +378,12 @@ final class LingobarController: NSObject, NSWindowDelegate {
         guard !isLingoPeekFrontmost else {
             return
         }
+        guard selectionPresentationGate.canPresent(
+            at: ProcessInfo.processInfo.systemUptime,
+            primaryMouseButtonPressed: NSEvent.pressedMouseButtons & 1 != 0
+        ) else {
+            return
+        }
         guard let selection = selectionReader.selectedText(),
               !selection.isEmpty else {
             handleMissingSelection()
@@ -303,7 +391,7 @@ final class LingobarController: NSObject, NSWindowDelegate {
         }
 
         emptySelectionPollCount = 0
-        guard lastPresentedLauncherSelection != selection else {
+        guard selectionPresentationGate.shouldPresentSelection(selection) else {
             return
         }
         presentLauncher(selection: selection, sourceAppName: frontmostSourceAppName())
@@ -312,21 +400,22 @@ final class LingobarController: NSObject, NSWindowDelegate {
     private func handleMissingSelection() {
         guard viewModel.mode == .launcher else {
             emptySelectionPollCount = 0
-            lastPresentedLauncherSelection = nil
             return
         }
         emptySelectionPollCount += 1
         if emptySelectionPollCount >= 2 {
-            hideSelectionLauncher()
+            hideSelectionLauncher(clearingPresentedSelection: false)
         }
     }
 
-    private func hideSelectionLauncher() {
+    private func hideSelectionLauncher(clearingPresentedSelection: Bool = true) {
         if viewModel.mode == .launcher {
             panel?.orderOut(nil)
         }
         emptySelectionPollCount = 0
-        lastPresentedLauncherSelection = nil
+        if clearingPresentedSelection {
+            selectionPresentationGate.clearPresentedSelection()
+        }
     }
 
     private var isLingoPeekFrontmost: Bool {
@@ -334,7 +423,7 @@ final class LingobarController: NSObject, NSWindowDelegate {
     }
 
     private func presentLauncher(selection: String, sourceAppName: String) {
-        lastPresentedLauncherSelection = selection
+        selectionPresentationGate.recordPresentedSelection(selection)
         viewModel.presentSelectionLauncher(selection: selection, sourceAppName: sourceAppName)
         let panel = ensurePanel()
         panel.setContentSize(contentSize)
@@ -343,10 +432,30 @@ final class LingobarController: NSObject, NSWindowDelegate {
     }
 
     private func show(_ panel: NSPanel) {
+        rememberFocusReturnApplication(NSWorkspace.shared.frontmostApplication)
         NSRunningApplication.current.activate(options: [.activateAllWindows])
         NSApp.activate(ignoringOtherApps: true)
         panel.makeKeyAndOrderFront(nil)
         panel.makeMain()
+    }
+
+    private func rememberFocusReturnApplication(_ application: NSRunningApplication?) {
+        guard application?.processIdentifier != ProcessInfo.processInfo.processIdentifier else { return }
+        focusReturnWindow = nil
+        focusReturnApplication = application?.activationPolicy == .regular ? application : nil
+    }
+
+    private func returnFocusFromPinnedPanel() {
+        guard NSApp.isActive, isLingoPeekFrontmost, panel?.isKeyWindow == true else { return }
+        if let window = focusReturnWindow, window.isVisible, !window.isMiniaturized {
+            window.makeKeyAndOrderFront(nil)
+            return
+        }
+        if let application = focusReturnApplication, !application.isTerminated, !application.isHidden {
+            NSApp.yieldActivation(to: application)
+            if application.activate(from: .current, options: []) { return }
+        }
+        NSApp.deactivate()
     }
 
     private func showLauncher(_ panel: NSPanel) {
@@ -354,6 +463,7 @@ final class LingobarController: NSObject, NSWindowDelegate {
     }
 
     func hide() {
+        viewModel.cancelPendingRequests()
         panel?.orderOut(nil)
     }
 
@@ -411,7 +521,12 @@ final class LingobarController: NSObject, NSWindowDelegate {
             defer: false
         )
         panel.onCancel = { [weak self] in
-            self?.hide()
+            guard let self else { return }
+            if viewModel.isPinned {
+                returnFocusFromPinnedPanel()
+            } else {
+                hide()
+            }
         }
         panel.onLanguageAction = { [weak self] descriptor in
             self?.viewModel.perform(descriptor)
@@ -420,7 +535,7 @@ final class LingobarController: NSObject, NSWindowDelegate {
         panel.level = .floating
         panel.backgroundColor = .clear
         panel.isOpaque = false
-        panel.hasShadow = true
+        panel.hasShadow = false
         panel.becomesKeyOnlyIfNeeded = false
         panel.hidesOnDeactivate = false
         panel.isMovableByWindowBackground = false
@@ -437,12 +552,17 @@ final class LingobarController: NSObject, NSWindowDelegate {
                     self?.hubWindowController.show(section: .settings)
                 },
                 onOpenAccessibility: { [weak self] in
+                    guard !AppSettings.usesIsolatedUITestData else { return }
                     Self.openAccessibilitySettings()
                     self?.refreshRuntimeSettings()
                 },
                 onOpenCollection: { [weak self] collectedPhraseID in
                     self?.hide()
                     self?.hubWindowController.show(section: .collection, selectedCollectionID: collectedPhraseID)
+                },
+                onOpenCorpus: { [weak self] id in
+                    self?.hide()
+                    self?.hubWindowController.show(section: .corpus, selectedCorpusID: id)
                 }
             )
         )
@@ -526,21 +646,19 @@ final class LingobarController: NSObject, NSWindowDelegate {
     }
 
     private func savedPanelOrigin() -> NSPoint? {
-        let defaults = UserDefaults.standard
-        guard defaults.object(forKey: Self.savedPanelOriginXKey) != nil,
-              defaults.object(forKey: Self.savedPanelOriginYKey) != nil else {
+        guard panelDefaults.object(forKey: Self.savedPanelOriginXKey) != nil,
+              panelDefaults.object(forKey: Self.savedPanelOriginYKey) != nil else {
             return nil
         }
         return NSPoint(
-            x: defaults.double(forKey: Self.savedPanelOriginXKey),
-            y: defaults.double(forKey: Self.savedPanelOriginYKey)
+            x: panelDefaults.double(forKey: Self.savedPanelOriginXKey),
+            y: panelDefaults.double(forKey: Self.savedPanelOriginYKey)
         )
     }
 
     private func savePanelPosition(_ origin: NSPoint) {
-        let defaults = UserDefaults.standard
-        defaults.set(origin.x, forKey: Self.savedPanelOriginXKey)
-        defaults.set(origin.y, forKey: Self.savedPanelOriginYKey)
+        panelDefaults.set(origin.x, forKey: Self.savedPanelOriginXKey)
+        panelDefaults.set(origin.y, forKey: Self.savedPanelOriginYKey)
     }
 
     private func updatePanelProgrammatically(_ updates: () -> Void) {
@@ -587,6 +705,16 @@ final class LingobarController: NSObject, NSWindowDelegate {
         savePanelPosition(panel.frame.origin)
     }
 
+    func windowDidResignKey(_ notification: Notification) {
+        guard let panel, notification.object as? NSPanel === panel,
+              viewModel.mode == .input, viewModel.inputText.isEmpty,
+              !viewModel.showsResult, !viewModel.isLoading,
+              !viewModel.isPinned, !viewModel.isFollowUpOpen else {
+            return
+        }
+        hide()
+    }
+
     @objc private func showFromMenu() {
         present()
     }
@@ -600,7 +728,7 @@ final class LingobarController: NSObject, NSWindowDelegate {
     }
 
     @objc private func showHubFromMenu() {
-        hubWindowController.show(section: .collection)
+        hubWindowController.show(section: .home)
     }
 
     @objc private func quitFromMenu() {
@@ -625,6 +753,8 @@ final class LingobarController: NSObject, NSWindowDelegate {
         guard !selectedText.isEmpty else {
             return
         }
+        focusReturnWindow = NSApp.keyWindow
+        focusReturnApplication = nil
         hide()
         switch LingobarRelaunchPlanner.plan(
             snapshots: item.resultSnapshots,
@@ -667,6 +797,13 @@ private final class LingobarPanel: NSPanel {
 
     override func sendEvent(_ event: NSEvent) {
         if event.type == .keyDown, event.keyCode == UInt16(kVK_Escape) {
+            if let input = firstResponder as? NSTextView, input.hasMarkedText() {
+                input.inputContext?.discardMarkedText()
+                if input.hasMarkedText() {
+                    input.insertText("", replacementRange: input.markedRange())
+                }
+                return
+            }
             onCancel?()
             return
         }
@@ -681,6 +818,7 @@ private final class LingobarPanel: NSPanel {
     }
 
     override func cancelOperation(_ sender: Any?) {
+        if let input = firstResponder as? NSTextView, input.hasMarkedText() { return }
         onCancel?()
     }
 

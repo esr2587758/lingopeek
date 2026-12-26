@@ -153,7 +153,7 @@ struct SelectionReader {
     }
 }
 
-private struct PasteboardSnapshot {
+struct PasteboardSnapshot {
     private struct Item {
         var values: [(type: NSPasteboard.PasteboardType, data: Data)]
     }

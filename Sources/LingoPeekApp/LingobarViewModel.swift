@@ -44,14 +44,17 @@ private struct LingobarFollowUpCompletion: Decodable, Sendable {
     }
 }
 
-private struct LingobarFollowUpContextSnapshot: Sendable {
-    var isAnchored: Bool
+private struct LingobarFollowUpAnchor: Sendable {
     var mode: LingobarMode
     var actionTitle: String
     var sourceText: String
     var resultTitle: String
     var resultSummary: String
     var resultRows: [LingobarRow]
+}
+
+private struct LingobarFollowUpContextSnapshot: Sendable {
+    var anchor: LingobarFollowUpAnchor?
     var conversation: [LingobarFollowUpConversationTurn]
 }
 
@@ -61,6 +64,7 @@ struct LingobarFollowUpExchange: Identifiable, Equatable, Sendable {
     var answer: String
     var key: LingobarFollowUpKey?
     var isLoading: Bool
+    var isSuccessful = false
 
     init(
         id: UUID = UUID(),
@@ -105,7 +109,7 @@ private enum LingobarFollowUpCompletionDecoder {
         """
         You are Lingobar's follow-up chatbot for quick English-learning questions.
         The UI language is Simplified Chinese. Answer the user's follow-up directly and concisely.
-        \(context.isAnchored ? "Use the provided Lingobar context as the main evidence. Do not invent a new source sentence." : "The user has turned off anchoring, so answer as a standalone quick question.")
+        \(context.anchor == nil ? "Answer the question using this conversation." : "Use the provided Lingobar context as the main evidence. Do not invent a new source sentence.")
         Use previous follow-up turns as conversation memory when the latest question refers to prior answers, wording, examples, or explanations.
         Keep the answer practical: 2-5 short paragraphs or bullets, no long essay. Do not use Markdown formatting markers such as ** or backticks.
         Return ONLY JSON with this schema:
@@ -115,12 +119,11 @@ private enum LingobarFollowUpCompletionDecoder {
     }
 
     private static func userPrompt(context: LingobarFollowUpContextSnapshot, question: String) -> String {
-        let rowText = context.resultRows
-            .prefix(6)
-            .map { "- \($0.label): \($0.value)" }
-            .joined(separator: "\n")
+        if context.anchor == nil, context.conversation.isEmpty {
+            return question
+        }
+
         let conversationText = context.conversation
-            .suffix(6)
             .enumerated()
             .map { index, turn in
                 """
@@ -130,26 +133,35 @@ private enum LingobarFollowUpCompletionDecoder {
                 """
             }
             .joined(separator: "\n\n")
-        return """
+        var prompt = """
         Follow-up question:
         \(question)
-
-        Anchored context: \(context.isAnchored ? "on" : "off")
-        Mode: \(context.mode.rawValue)
-        Current action: \(context.actionTitle)
-        Source text:
-        \(context.sourceText)
-
-        Current result title: \(context.resultTitle)
-        Current result summary:
-        \(context.resultSummary)
-
-        Current result rows:
-        \(rowText.isEmpty ? "(none)" : rowText)
-
-        Previous follow-up turns:
-        \(conversationText.isEmpty ? "(none)" : conversationText)
         """
+        if let anchor = context.anchor {
+            let rowText = anchor.resultRows.prefix(6)
+                .map { "- \($0.label): \($0.value)" }
+                .joined(separator: "\n")
+            prompt += """
+
+
+            Anchored context: on
+            Mode: \(anchor.mode.rawValue)
+            Current action: \(anchor.actionTitle)
+            Source text:
+            \(anchor.sourceText)
+
+            Current result title: \(anchor.resultTitle)
+            Current result summary:
+            \(anchor.resultSummary)
+
+            Current result rows:
+            \(rowText.isEmpty ? "(none)" : rowText)
+            """
+        }
+        if !conversationText.isEmpty {
+            prompt += "\n\nPrevious follow-up turns:\n\(conversationText)"
+        }
+        return prompt
     }
 }
 
@@ -765,13 +777,12 @@ final class LingobarViewModel: ObservableObject {
     @Published var loadingStartedAt: Date?
     @Published var isResultStale = false
     @Published var recentCollectedPhraseID: UUID?
+    @Published private(set) var saveFailureMessage: String?
+    @Published private(set) var learningRepeatHint: CorpusRepeatHint?
     @Published var isFollowUpOpen = false
-    @Published var isFollowUpContextAnchored = true
+    @Published private(set) var isFollowUpContextAnchored = true
     @Published var followUpDraft = ""
-    @Published var followUpThread: [LingobarFollowUpExchange] = []
-    @Published var followUpQuestion = ""
-    @Published var followUpAnswer = ""
-    @Published var followUpKey: LingobarFollowUpKey?
+    @Published private(set) var followUpThread: [LingobarFollowUpExchange] = []
     @Published var isFollowUpLoading = false
     @Published private(set) var sharedLearningInsights: LingobarLearningInsights = .empty
     var onLayoutChanged: (() -> Void)?
@@ -779,24 +790,37 @@ final class LingobarViewModel: ObservableObject {
     @Published var actions: [LingobarActionDescriptor] = AppSettings.actionDescriptors
     private let store: PhraseStore
     private let historyStore: LingobarHistoryStore
+    private let learningLookupStore: CorpusLookupStore?
+    private let pasteboard: NSPasteboard
+    private let makeAIClient: () -> OpenAICompatibleClient?
+    private var pendingLearningEncounter: UUID?
     private var currentHistoryRecord: LingobarHistoryRecord?
     private var activeResultSnapshots: [String: LingobarStoredResultSnapshot] = [:]
     private var activeAIRequestID = UUID()
+    private var completionTask: Task<LingobarAICompletionResult, Error>?
+    private var activeGrammarRequestKey: GrammarRequestKey?
     private var grammarResultCache: [GrammarRequestKey: GrammarResult] = [:]
     private var grammarCacheKeys: [GrammarRequestKey] = []
     private var grammarRequests: [GrammarRequestKey: Task<GrammarResult, Error>] = [:]
     private let grammarCacheLimit = 6
-    private var sharedLearningInsightsKey: GrammarRequestKey?
     private var activeFollowUpRequestID = UUID()
     private var activeFollowUpExchangeID: UUID?
+    private var followUpRequestTask: Task<Void, Never>?
     private var followUpRevealTask: Task<Void, Never>?
 
-    init(store: PhraseStore = .defaultStore(), historyStore: LingobarHistoryStore = .defaultStore()) {
+    init(
+        store: PhraseStore = AppSettings.makePhraseStore(),
+        historyStore: LingobarHistoryStore = AppSettings.makeHistoryStore(),
+        learningLookupStore: CorpusLookupStore? = nil,
+        pasteboard: NSPasteboard = AppSettings.actionPasteboard,
+        makeAIClient: @escaping () -> OpenAICompatibleClient? = AppSettings.makeAIClient
+    ) {
         self.store = store
         self.historyStore = historyStore
-        self.savedPhrases = (try? store.load()) ?? [
-            SavedPhrase(title: "selection-first", note: "以选区为入口，而不是先打开 App。")
-        ]
+        self.learningLookupStore = learningLookupStore
+        self.pasteboard = pasteboard
+        self.makeAIClient = makeAIClient
+        self.savedPhrases = (try? store.load()) ?? []
 
         self.result = LingobarViewModel.pendingResult(
             for: LingobarActionDescriptor(builtInAction: .translate),
@@ -804,11 +828,19 @@ final class LingobarViewModel: ObservableObject {
         )
     }
 
-    func present(selection: String?, sourceAppName: String = "当前 App", requestedActionID: String? = nil) {
+    func present(
+        selection: String?,
+        sourceAppName: String = "当前 App",
+        requestedActionID: String? = nil,
+        recordsLearningEncounter: Bool = true,
+        prefillsClipboard: Bool = true
+    ) {
+        invalidateAIRequest()
+        beginLearningEncounter(recordsLearningEncounter && selection != nil)
         actions = AppSettings.actionDescriptors
         currentHistoryRecord = nil
         activeResultSnapshots = [:]
-        recentCollectedPhraseID = nil
+        resetCollectionFeedback()
         isResultStale = false
         resetSharedLearningInsights()
         resetFollowUpSession(sendsLayoutChange: false)
@@ -832,7 +864,7 @@ final class LingobarViewModel: ObservableObject {
             mode = .input
             action = actionDescriptor(for: requestedActionID ?? LanguageAction.rewrite.actionID)
                 ?? LingobarActionDescriptor(builtInAction: .rewrite)
-            inputText = AppSettings.autoReadClipboard ? clipboardText() : ""
+            inputText = prefillsClipboard && AppSettings.autoReadClipboard ? clipboardText() : ""
             result = pendingResult(for: action)
             grammarResult = nil
             showsResult = false
@@ -842,15 +874,25 @@ final class LingobarViewModel: ObservableObject {
         }
     }
 
-    func presentInputMode() {
+    func presentInputMode(reusingVisibleSession: Bool = false) {
+        if reusingVisibleSession, mode == .input { return }
+        isPinned = false
         present(selection: nil, sourceAppName: "输入模式", requestedActionID: LanguageAction.rewrite.actionID)
     }
 
+    var keepsCurrentSessionOnSelectionChange: Bool {
+        if mode == .launcher { return false }
+        return isPinned || isLoading || isFollowUpOpen || isFollowUpLoading || !followUpDraft.isEmpty ||
+            (mode == .input && (!inputText.isEmpty || showsResult))
+    }
+
     func presentSelectionLauncher(selection: String, sourceAppName: String = "当前 App") {
+        invalidateAIRequest()
+        beginLearningEncounter(true)
         actions = AppSettings.actionDescriptors
         currentHistoryRecord = nil
         activeResultSnapshots = [:]
-        recentCollectedPhraseID = nil
+        resetCollectionFeedback()
         isResultStale = false
         resetSharedLearningInsights()
         resetFollowUpSession(sendsLayoutChange: false)
@@ -858,8 +900,6 @@ final class LingobarViewModel: ObservableObject {
         selectionSource = sourceAppName
         selectedText = selection
         showsResult = false
-        isLoading = false
-        loadingStartedAt = nil
         status = "选择动作"
         onLayoutChanged?()
     }
@@ -887,7 +927,8 @@ final class LingobarViewModel: ObservableObject {
         present(
             selection: Self.defaultExampleSelection,
             sourceAppName: sourceAppName,
-            requestedActionID: AppSettings.defaultEnglishActionID
+            requestedActionID: AppSettings.defaultEnglishActionID,
+            recordsLearningEncounter: false
         )
         status = "示例文本"
     }
@@ -912,10 +953,13 @@ final class LingobarViewModel: ObservableObject {
     }
 
     func presentGrammarFixture(sourceAppName: String = "Lingobar") {
+        invalidateAIRequest()
+        beginLearningEncounter(false)
         actions = AppSettings.actionDescriptors
         currentHistoryRecord = nil
         activeResultSnapshots = [:]
-        recentCollectedPhraseID = nil
+        resetCollectionFeedback()
+        isResultStale = false
         resetSharedLearningInsights()
         resetFollowUpSession(sendsLayoutChange: false)
         let grammar = GrammarResult.fixture(id: AppSettings.grammarFixtureID) ?? .mockupFixture
@@ -934,10 +978,12 @@ final class LingobarViewModel: ObservableObject {
     }
 
     func presentSetupGate(_ setupGateStatus: SetupGateStatus) {
+        invalidateAIRequest()
+        beginLearningEncounter(false)
         actions = AppSettings.actionDescriptors
         currentHistoryRecord = nil
         activeResultSnapshots = [:]
-        recentCollectedPhraseID = nil
+        resetCollectionFeedback()
         resetSharedLearningInsights()
         resetFollowUpSession(sendsLayoutChange: false)
         mode = .setup
@@ -972,7 +1018,7 @@ final class LingobarViewModel: ObservableObject {
             return
         }
 
-        recentCollectedPhraseID = nil
+        resetCollectionFeedback()
         if !isResultStale, let storedSnapshot = activeResultSnapshots[newAction.id] {
             applyStoredSnapshot(storedSnapshot, action: newAction, status: "已从快照打开")
             return
@@ -985,6 +1031,7 @@ final class LingobarViewModel: ObservableObject {
 
         switch newAction.builtInAction {
         case .copy:
+            invalidateAIRequest()
             copyResult()
         case .translate, .grammar, .rewrite, .examples, .pronounce, nil:
             result = pendingResult(for: newAction)
@@ -998,17 +1045,18 @@ final class LingobarViewModel: ObservableObject {
 
     func submitInput() {
         mode = .input
+        beginLearningEncounter(false)
         let submittedText = inputText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !submittedText.isEmpty else {
             status = "请输入内容"
             return
         }
         inputText = submittedText
-        activeAIRequestID = UUID()
+        invalidateAIRequest()
         activeResultSnapshots = [:]
         currentHistoryRecord = nil
         grammarResult = nil
-        recentCollectedPhraseID = nil
+        resetCollectionFeedback()
         resetSharedLearningInsights()
         resetFollowUpThread()
         perform(action)
@@ -1019,6 +1067,8 @@ final class LingobarViewModel: ObservableObject {
               descriptor.isResultProducing else {
             return
         }
+        invalidateAIRequest()
+        resetCollectionFeedback()
         action = descriptor
         result = pendingResult(for: descriptor)
         showsResult = false
@@ -1036,7 +1086,9 @@ final class LingobarViewModel: ObservableObject {
         guard mode == .selection else {
             return
         }
-        activeAIRequestID = UUID()
+        invalidateAIRequest()
+        beginLearningEncounter(false)
+        resetCollectionFeedback()
         currentHistoryRecord = nil
         activeResultSnapshots = [:]
         grammarResult = nil
@@ -1073,7 +1125,8 @@ final class LingobarViewModel: ObservableObject {
         mode != .setup &&
             !activeText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
             showsResult &&
-            !isLoading
+            !isLoading &&
+            (!isFollowUpContextAnchored || !isResultStale)
     }
 
     var visibleLearningInsights: LingobarLearningInsights {
@@ -1097,11 +1150,21 @@ final class LingobarViewModel: ObservableObject {
             let text = activeText.trimmingCharacters(in: .whitespacesAndNewlines)
             return text.isEmpty ? result.title : text
         }
-        return "未锚定上下文"
+        return "独立会话"
+    }
+
+    var followUpSendScope: String {
+        if isFollowUpContextAnchored {
+            return "发送问题、当前原文和结果，以及本会话最近的问答"
+        }
+        return followUpThread.contains(where: \.isSuccessful)
+            ? "发送问题和本次自由会话最近的问答"
+            : "仅发送你输入的问题"
     }
 
     var followUpSuggestions: [String] {
-        switch action.builtInAction {
+        guard isFollowUpContextAnchored else { return [] }
+        return switch action.builtInAction {
         case .grammar:
             [
                 "这句最容易读错的是哪一层？",
@@ -1156,9 +1219,6 @@ final class LingobarViewModel: ObservableObject {
             closeFollowUp()
         } else {
             isFollowUpOpen = true
-            if !hasFollowUpExchange {
-                isFollowUpContextAnchored = true
-            }
             status = "追问已打开"
             onLayoutChanged?()
         }
@@ -1173,8 +1233,9 @@ final class LingobarViewModel: ObservableObject {
     }
 
     func toggleFollowUpContextAnchor() {
+        resetFollowUpThread()
         isFollowUpContextAnchored.toggle()
-        status = isFollowUpContextAnchored ? "已锚定上下文" : "已取消锚定"
+        status = isFollowUpContextAnchored ? "已锚定上下文" : "已开启自由会话"
     }
 
     func submitFollowUp(_ overrideQuestion: String? = nil) {
@@ -1191,7 +1252,7 @@ final class LingobarViewModel: ObservableObject {
             status = "暂无可追问内容"
             return
         }
-        guard let aiClient = AppSettings.makeAIClient() else {
+        guard let aiClient = makeAIClient() else {
             appendFollowUpExchange(
                 LingobarFollowUpExchange(
                     question: question,
@@ -1205,12 +1266,19 @@ final class LingobarViewModel: ObservableObject {
         }
 
         let context = followUpContextSnapshot()
-        let exchangeID = appendFollowUpExchange(
-            LingobarFollowUpExchange(
-                question: question,
-                isLoading: true
+        let exchangeID: UUID
+        if let failed = followUpThread.last,
+           !failed.isSuccessful, !failed.isLoading, failed.question == question {
+            exchangeID = failed.id
+            updateFollowUpExchange(id: exchangeID) { exchange in
+                exchange.answer = ""
+                exchange.isLoading = true
+            }
+        } else {
+            exchangeID = appendFollowUpExchange(
+                LingobarFollowUpExchange(question: question, isLoading: true)
             )
-        )
+        }
         followUpDraft = ""
         isFollowUpLoading = true
         status = "追问生成中"
@@ -1218,51 +1286,44 @@ final class LingobarViewModel: ObservableObject {
         activeFollowUpRequestID = requestID
         activeFollowUpExchangeID = exchangeID
 
-        let completionTask = Task.detached(priority: .userInitiated) {
-            try await LingobarFollowUpCompletionDecoder.decode(
-                aiClient: aiClient,
-                context: context,
-                question: question
-            )
-        }
-        Task {
+        followUpRequestTask = Task { [weak self] in
             do {
-                let completion = try await completionTask.value
-                completeFollowUp(completion, requestID: requestID)
+                let completion = try await LingobarFollowUpCompletionDecoder.decode(
+                    aiClient: aiClient,
+                    context: context,
+                    question: question
+                )
+                self?.completeFollowUp(completion, requestID: requestID)
             } catch {
-                failFollowUp(error, requestID: requestID)
+                self?.failFollowUp(error, requestID: requestID)
             }
         }
     }
 
     func copyFollowUpAnswer(exchangeID: UUID? = nil) {
-        let exchange = followUpExchange(for: exchangeID)
-        let answer = (exchange?.answer ?? followUpAnswer).trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !answer.isEmpty else {
+        guard let exchange = followUpExchange(for: exchangeID), exchange.isSuccessful else {
             return
         }
         recentCollectedPhraseID = nil
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(answer, forType: .string)
+        pasteboard.clearContents()
+        pasteboard.setString(exchange.answer, forType: .string)
         status = "已复制追问回答"
     }
 
     @discardableResult
     func collectFollowUpAnswer(exchangeID: UUID? = nil) -> UUID? {
-        let exchange = followUpExchange(for: exchangeID)
-        let answer = (exchange?.answer ?? followUpAnswer).trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !answer.isEmpty else {
+        guard let exchange = followUpExchange(for: exchangeID), exchange.isSuccessful else {
             return nil
         }
-        let question = exchange?.question ?? followUpQuestion
-        let key = exchange?.key ?? followUpKey
+        let answer = exchange.answer
+        let key = exchange.key
         return collectFragment(
             LingobarCollectionFragment(
                 title: key?.term ?? String(answer.prefix(42)),
                 note: "追问回答",
                 type: key == nil ? "文本" : "短语",
                 rows: [
-                    LingobarRow("问题", question),
+                    LingobarRow("问题", exchange.question),
                     LingobarRow("回答", answer)
                 ]
             )
@@ -1295,6 +1356,7 @@ final class LingobarViewModel: ObservableObject {
 
     @discardableResult
     func collectFragment(_ fragment: LingobarCollectionFragment) -> UUID? {
+        resetCollectionFeedback()
         let title = phraseTitle(from: fragment.title)
         guard !title.isEmpty else {
             return nil
@@ -1317,7 +1379,7 @@ final class LingobarViewModel: ObservableObject {
                 type: fragment.type
             )
         )
-        let phrase = SavedPhrase(
+        var phrase = SavedPhrase(
             title: title,
             note: fragment.note,
             type: fragment.type.isEmpty ? "文本" : fragment.type,
@@ -1328,26 +1390,45 @@ final class LingobarViewModel: ObservableObject {
             sourceActionTitle: action.title,
             resultSnapshot: snapshot
         )
-        savedPhrases.insert(phrase, at: 0)
-        try? store.save(savedPhrases)
+        do {
+            var phrases = try store.load()
+            if let existing = phrases.first(where: {
+                $0.title == phrase.title && $0.note == phrase.note && $0.type == phrase.type &&
+                    $0.sourceText == phrase.sourceText && $0.sourceAppName == phrase.sourceAppName &&
+                    $0.sourceActionID == phrase.sourceActionID && $0.resultSnapshot?.rows == snapshot.rows
+            }) {
+                phrase = existing
+            } else {
+                phrases.insert(phrase, at: 0)
+                try store.save(phrases)
+            }
+            savedPhrases = phrases
+        } catch {
+            status = "收藏失败"
+            saveFailureMessage = "收藏失败，可再次点按收藏重试"
+            return nil
+        }
         recentCollectedPhraseID = phrase.id
         status = "已收藏"
         return phrase.id
     }
 
     func saveCurrentHistorySnapshot() {
-        guard let record = currentHistoryRecord ?? LingobarHistoryRecord.make(
+        resetCollectionFeedback()
+        guard showsResult, !isLoading, !isResultStale,
+              let record = currentHistoryRecord ?? LingobarHistoryRecord.make(
             action: action,
             sourceText: activeText,
             sourceAppName: activeSourceAppName,
             result: result
         ) else {
-            recentCollectedPhraseID = nil
             status = "暂无可保存内容"
             return
         }
-        recentCollectedPhraseID = nil
         var savedRecord = record
+        if currentHistoryRecord == nil, learningLookupStore != nil {
+            savedRecord.usesLearningLookupLedger = true
+        }
         savedRecord.isSaved = true
         if !activeResultSnapshots.isEmpty {
             savedRecord.resultSnapshots.merge(activeResultSnapshots) { _, new in new }
@@ -1359,15 +1440,20 @@ final class LingobarViewModel: ObservableObject {
             } ?? savedRecord
             status = "已保存"
         } catch {
-            currentHistoryRecord = savedRecord
             status = "保存失败"
+            saveFailureMessage = "保存失败，可再次点按保存重试"
         }
+    }
+
+    private func resetCollectionFeedback() {
+        recentCollectedPhraseID = nil
+        saveFailureMessage = nil
     }
 
     func copyResult() {
         recentCollectedPhraseID = nil
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(result.summary, forType: .string)
+        pasteboard.clearContents()
+        pasteboard.setString(result.summary, forType: .string)
         status = "已复制"
     }
 
@@ -1396,6 +1482,7 @@ final class LingobarViewModel: ObservableObject {
     }
 
     private func showUnavailableAction(_ unavailableAction: LingobarActionDescriptor) {
+        invalidateAIRequest()
         action = unavailableAction
         grammarResult = nil
         result = errorResult(message: "\(unavailableAction.title)暂不支持当前文本。")
@@ -1417,7 +1504,7 @@ final class LingobarViewModel: ObservableObject {
     }
 
     private func clipboardText() -> String {
-        NSPasteboard.general.string(forType: .string)?
+        pasteboard.string(forType: .string)?
             .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
     }
 
@@ -1427,7 +1514,7 @@ final class LingobarViewModel: ObservableObject {
             return
         }
         inputText = ""
-        present(selection: selectedText, sourceAppName: "Lingobar")
+        present(selection: selectedText, sourceAppName: "Lingobar", recordsLearningEncounter: false)
     }
 
     func presentSnapshot(
@@ -1441,7 +1528,8 @@ final class LingobarViewModel: ObservableObject {
         resultSnapshots: [String: LingobarStoredResultSnapshot] = [:]
     ) {
         actions = AppSettings.actionDescriptors
-        activeAIRequestID = UUID()
+        invalidateAIRequest()
+        beginLearningEncounter(false)
         resetSharedLearningInsights()
         resetFollowUpSession(sendsLayoutChange: false)
         mode = .selection
@@ -1459,7 +1547,8 @@ final class LingobarViewModel: ObservableObject {
             grammarResult: grammarSnapshot ?? resultSnapshots[action.id]?.grammarResult
         )
         activeResultSnapshots = snapshots
-        recentCollectedPhraseID = nil
+        resetCollectionFeedback()
+        isResultStale = false
         grammarResult = action.builtInAction == .grammar ? activeResultSnapshots[action.id]?.grammarResult : nil
         if let grammarSnapshot = grammarSnapshot ?? activeResultSnapshots[LanguageAction.grammar.actionID]?.grammarResult {
             setSharedLearningInsights(from: grammarSnapshot)
@@ -1510,7 +1599,7 @@ final class LingobarViewModel: ObservableObject {
         action newAction: LingobarActionDescriptor,
         status message: String
     ) {
-        activeAIRequestID = UUID()
+        invalidateAIRequest()
         action = newAction
         grammarResult = newAction.builtInAction == .grammar ? snapshot.grammarResult : nil
         result = snapshot.result
@@ -1522,13 +1611,17 @@ final class LingobarViewModel: ObservableObject {
     }
 
     func insertResult() {
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(result.summary, forType: .string)
+        pasteboard.clearContents()
+        pasteboard.setString(result.summary, forType: .string)
         status = "Ready to paste"
     }
 
     private var activeText: String {
         mode == .input ? inputText : selectedText
+    }
+
+    var isSingleWordTranslation: Bool {
+        action.builtInAction == .translate && Self.isSingleEnglishWord(activeText)
     }
 
     private var activeSourceAppName: String {
@@ -1538,30 +1631,38 @@ final class LingobarViewModel: ObservableObject {
     private func resetFollowUpSession(sendsLayoutChange: Bool = true) {
         closeFollowUp(sendsLayoutChange: sendsLayoutChange)
         resetFollowUpThread()
+        isFollowUpContextAnchored = true
     }
 
     private func resetFollowUpThread() {
-        followUpRevealTask?.cancel()
-        followUpRevealTask = nil
-        activeFollowUpRequestID = UUID()
-        activeFollowUpExchangeID = nil
+        cancelFollowUpRequest()
         followUpDraft = ""
         followUpThread = []
-        followUpQuestion = ""
-        followUpAnswer = ""
-        followUpKey = nil
+    }
+
+    private func cancelFollowUpRequest() {
+        activeFollowUpRequestID = UUID()
+        activeFollowUpExchangeID = nil
+        followUpRequestTask?.cancel()
+        followUpRequestTask = nil
+        followUpRevealTask?.cancel()
+        followUpRevealTask = nil
         isFollowUpLoading = false
     }
 
     private func followUpContextSnapshot() -> LingobarFollowUpContextSnapshot {
-        LingobarFollowUpContextSnapshot(
-            isAnchored: isFollowUpContextAnchored,
-            mode: mode,
-            actionTitle: action.title,
-            sourceText: activeText,
-            resultTitle: result.title,
-            resultSummary: result.summary,
-            resultRows: result.rows,
+        let anchor = isFollowUpContextAnchored
+            ? LingobarFollowUpAnchor(
+                mode: mode,
+                actionTitle: action.title,
+                sourceText: activeText,
+                resultTitle: result.title,
+                resultSummary: result.summary,
+                resultRows: result.rows
+            )
+            : nil
+        return LingobarFollowUpContextSnapshot(
+            anchor: anchor,
             conversation: followUpConversationContext()
         )
     }
@@ -1571,6 +1672,7 @@ final class LingobarViewModel: ObservableObject {
               let exchangeID = activeFollowUpExchangeID else {
             return
         }
+        followUpRequestTask = nil
         followUpRevealTask?.cancel()
         updateFollowUpExchange(id: exchangeID) { exchange in
             exchange.answer = ""
@@ -1594,6 +1696,7 @@ final class LingobarViewModel: ObservableObject {
             updateFollowUpExchange(id: exchangeID) { exchange in
                 exchange.key = completion.key
                 exchange.isLoading = false
+                exchange.isSuccessful = true
             }
             isFollowUpLoading = false
             status = "追问完成"
@@ -1606,6 +1709,7 @@ final class LingobarViewModel: ObservableObject {
               let exchangeID = activeFollowUpExchangeID else {
             return
         }
+        followUpRequestTask = nil
         followUpRevealTask?.cancel()
         followUpRevealTask = nil
         updateFollowUpExchange(id: exchangeID) { exchange in
@@ -1615,6 +1719,9 @@ final class LingobarViewModel: ObservableObject {
             exchange.key = nil
             exchange.isLoading = false
         }
+        if followUpDraft.isEmpty, let failed = followUpExchange(for: exchangeID) {
+            followUpDraft = failed.question
+        }
         isFollowUpLoading = false
         status = "追问失败"
     }
@@ -1622,7 +1729,6 @@ final class LingobarViewModel: ObservableObject {
     @discardableResult
     private func appendFollowUpExchange(_ exchange: LingobarFollowUpExchange) -> UUID {
         followUpThread.append(exchange)
-        syncLatestFollowUpState(from: exchange)
         return exchange.id
     }
 
@@ -1636,15 +1742,6 @@ final class LingobarViewModel: ObservableObject {
         var exchange = followUpThread[index]
         transform(&exchange)
         followUpThread[index] = exchange
-        if followUpThread.last?.id == id {
-            syncLatestFollowUpState(from: exchange)
-        }
-    }
-
-    private func syncLatestFollowUpState(from exchange: LingobarFollowUpExchange) {
-        followUpQuestion = exchange.question
-        followUpAnswer = exchange.answer
-        followUpKey = exchange.key
     }
 
     private func followUpExchange(for id: UUID?) -> LingobarFollowUpExchange? {
@@ -1656,7 +1753,7 @@ final class LingobarViewModel: ObservableObject {
 
     private func followUpConversationContext() -> [LingobarFollowUpConversationTurn] {
         followUpThread
-            .filter { !$0.isLoading && !$0.answer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+            .filter(\.isSuccessful)
             .suffix(6)
             .map {
                 LingobarFollowUpConversationTurn(
@@ -1682,8 +1779,37 @@ final class LingobarViewModel: ObservableObject {
         return chunks
     }
 
+    private func invalidateAIRequest() {
+        activeAIRequestID = UUID()
+        completionTask = nil
+        activeGrammarRequestKey = nil
+        isLoading = false
+        loadingStartedAt = nil
+    }
+
+    func cancelPendingRequests() {
+        if isLoading {
+            completionTask?.cancel()
+            if let activeGrammarRequestKey {
+                grammarRequests.removeValue(forKey: activeGrammarRequestKey)?.cancel()
+            }
+            invalidateAIRequest()
+            status = "已取消生成"
+        }
+        if isFollowUpLoading {
+            if let exchangeID = activeFollowUpExchangeID,
+               let index = followUpThread.firstIndex(where: { $0.id == exchangeID }) {
+                let interrupted = followUpThread.remove(at: index)
+                if followUpDraft.isEmpty { followUpDraft = interrupted.question }
+            }
+            cancelFollowUpRequest()
+            status = "已取消追问"
+        }
+    }
+
     private func runAIIfAvailable(for action: LingobarActionDescriptor, text: String) {
-        guard let aiClient = AppSettings.makeAIClient() else {
+        invalidateAIRequest()
+        guard let aiClient = makeAIClient() else {
             status = "需要 AI 设置"
             grammarResult = nil
             loadingStartedAt = nil
@@ -1693,10 +1819,11 @@ final class LingobarViewModel: ObservableObject {
 
         let historySourceText = text
         let historySourceAppName = mode == .input ? "输入模式" : selectionSource
-        let requestID = UUID()
-        activeAIRequestID = requestID
-        if action.builtInAction != .grammar {
-            warmSharedLearningInsightsIfAvailable(for: text, aiClient: aiClient)
+        let requestID = activeAIRequestID
+        if action.builtInAction != .grammar, mode == .selection,
+           let key = grammarRequestKey(for: text, configuration: aiClient.configuration),
+           let cachedGrammar = grammarResultCache[key] {
+            setSharedLearningInsights(from: cachedGrammar)
         }
 
         let grammarKey = action.builtInAction == .grammar
@@ -1709,7 +1836,7 @@ final class LingobarViewModel: ObservableObject {
                 requestID: requestID,
                 historySourceText: historySourceText,
                 historySourceAppName: historySourceAppName,
-                grammarCacheKey: grammarKey
+                countsLearningEncounter: false
             )
             return
         }
@@ -1721,7 +1848,9 @@ final class LingobarViewModel: ObservableObject {
         onLayoutChanged?()
 
         if let grammarKey {
-            let grammarTask = grammarRequests[grammarKey] ?? Task.detached(priority: .userInitiated) {
+            let existingTask = grammarRequests[grammarKey]
+            activeGrammarRequestKey = grammarKey
+            let grammarTask = existingTask ?? Task.detached(priority: .userInitiated) { [weak self] in
                 try await LingobarAICompletionDecoder.decodeGrammar(
                     aiClient: aiClient,
                     user: text,
@@ -1738,25 +1867,28 @@ final class LingobarViewModel: ObservableObject {
             Task {
                 do {
                     let grammar = try await grammarTask.value
-                    grammarRequests[grammarKey] = nil
-                    rememberGrammarResult(grammar, for: grammarKey)
+                    if existingTask == nil && !grammarTask.isCancelled {
+                        grammarRequests[grammarKey] = nil
+                        rememberGrammarResult(grammar, for: grammarKey)
+                    }
                     completeAIRequest(
                         .grammar(grammar),
                         action: action,
                         requestID: requestID,
                         historySourceText: historySourceText,
-                        historySourceAppName: historySourceAppName,
-                        grammarCacheKey: grammarKey
+                        historySourceAppName: historySourceAppName
                     )
                 } catch {
-                    grammarRequests[grammarKey] = nil
+                    if existingTask == nil && !grammarTask.isCancelled {
+                        grammarRequests[grammarKey] = nil
+                    }
                     failGrammarRequest(error, requestID: requestID)
                 }
             }
             return
         }
 
-        let system = systemPrompt(for: action)
+        let system = systemPrompt(for: action, text: text)
         let user = action.customPromptAction?.userPrompt(for: text) ?? text
         let completionTask = Task.detached(priority: .userInitiated) {
             if let builtInAction = action.builtInAction {
@@ -1773,6 +1905,7 @@ final class LingobarViewModel: ObservableObject {
                 user: user
             )
         }
+        self.completionTask = completionTask
         Task {
             do {
                 let decoded = try await completionTask.value
@@ -1781,8 +1914,7 @@ final class LingobarViewModel: ObservableObject {
                     action: action,
                     requestID: requestID,
                     historySourceText: historySourceText,
-                    historySourceAppName: historySourceAppName,
-                    grammarCacheKey: nil
+                    historySourceAppName: historySourceAppName
                 )
             } catch {
                 self.failAIRequest(error, requestID: requestID)
@@ -1829,11 +1961,13 @@ final class LingobarViewModel: ObservableObject {
         requestID: UUID,
         historySourceText: String,
         historySourceAppName: String,
-        grammarCacheKey: GrammarRequestKey?
+        countsLearningEncounter: Bool = true
     ) {
         guard activeAIRequestID == requestID else {
             return
         }
+        completionTask = nil
+        activeGrammarRequestKey = nil
 
         var completedGrammarResult: GrammarResult?
         switch decoded {
@@ -1842,10 +1976,7 @@ final class LingobarViewModel: ObservableObject {
             grammarResult = grammar
             completedGrammarResult = grammar
             result = grammar.lingobarResult(shortcut: shortcut(for: action))
-            setSharedLearningInsights(from: grammar, key: grammarCacheKey)
-            if let grammarCacheKey {
-                rememberGrammarResult(grammar, for: grammarCacheKey)
-            }
+            setSharedLearningInsights(from: grammar)
         case .structured(let structured):
             grammarResult = nil
             result = structured.lingobarResult(shortcut: shortcut(for: action))
@@ -1861,7 +1992,8 @@ final class LingobarViewModel: ObservableObject {
             sourceText: historySourceText,
             sourceAppName: historySourceAppName,
             result: result,
-            grammarSnapshot: completedGrammarResult
+            grammarSnapshot: completedGrammarResult,
+            countsLearningEncounter: countsLearningEncounter
         )
     }
 
@@ -1869,6 +2001,8 @@ final class LingobarViewModel: ObservableObject {
         guard activeAIRequestID == requestID else {
             return
         }
+        completionTask = nil
+        activeGrammarRequestKey = nil
 
         grammarResult = nil
         if error is DecodingError {
@@ -1950,53 +2084,6 @@ final class LingobarViewModel: ObservableObject {
         )
     }
 
-    private func warmSharedLearningInsightsIfAvailable(
-        for text: String,
-        aiClient: OpenAICompatibleClient
-    ) {
-        guard mode == .selection,
-              LanguageAction.grammar.isAvailable(for: text),
-              let grammarKey = grammarRequestKey(for: text, configuration: aiClient.configuration) else {
-            return
-        }
-
-        if sharedLearningInsightsKey == grammarKey, !sharedLearningInsights.isEmpty {
-            return
-        }
-        sharedLearningInsightsKey = grammarKey
-
-        if let cachedGrammar = grammarResultCache[grammarKey] {
-            setSharedLearningInsights(from: cachedGrammar, key: grammarKey)
-            return
-        }
-
-        let grammarTask = grammarRequests[grammarKey] ?? Task.detached(priority: .utility) {
-            try await LingobarAICompletionDecoder.decodeGrammar(
-                aiClient: aiClient,
-                user: text
-            )
-        }
-        grammarRequests[grammarKey] = grammarTask
-
-        Task {
-            do {
-                let grammar = try await grammarTask.value
-                grammarRequests[grammarKey] = nil
-                rememberGrammarResult(grammar, for: grammarKey)
-                guard sharedLearningInsightsKey == grammarKey,
-                      grammarRequestKey(for: activeText, configuration: aiClient.configuration) == grammarKey else {
-                    return
-                }
-                setSharedLearningInsights(from: grammar, key: grammarKey)
-            } catch {
-                if sharedLearningInsightsKey == grammarKey {
-                    sharedLearningInsightsKey = nil
-                }
-                grammarRequests[grammarKey] = nil
-            }
-        }
-    }
-
     private func rememberGrammarResult(_ grammar: GrammarResult, for key: GrammarRequestKey) {
         grammarResultCache[key] = grammar
         grammarCacheKeys.removeAll { $0 == key }
@@ -2006,25 +2093,10 @@ final class LingobarViewModel: ObservableObject {
             let oldestKey = grammarCacheKeys.removeFirst()
             grammarResultCache.removeValue(forKey: oldestKey)
         }
-
-        if sharedLearningInsightsKey == key {
-            setSharedLearningInsights(from: grammar, key: key)
-        }
     }
 
-    private func setSharedLearningInsights(from grammar: GrammarResult, key: GrammarRequestKey? = nil) {
-        setSharedLearningInsights(grammar.learningInsights, key: key)
-    }
-
-    private func setSharedLearningInsights(_ insights: LingobarLearningInsights, key: GrammarRequestKey? = nil) {
-        let insights = LingobarLearningInsights(
-            collocations: insights.collocations,
-            phrases: insights.phrases,
-            grammarPoints: insights.grammarPoints
-        )
-        if let key {
-            sharedLearningInsightsKey = key
-        }
+    private func setSharedLearningInsights(from grammar: GrammarResult) {
+        let insights = grammar.learningInsights
         if sharedLearningInsights != insights {
             sharedLearningInsights = insights
         }
@@ -2043,7 +2115,6 @@ final class LingobarViewModel: ObservableObject {
     }
 
     private func resetSharedLearningInsights() {
-        sharedLearningInsightsKey = nil
         sharedLearningInsights = .empty
     }
 
@@ -2052,7 +2123,8 @@ final class LingobarViewModel: ObservableObject {
         sourceText: String,
         sourceAppName: String,
         result: LingobarResult,
-        grammarSnapshot: GrammarResult? = nil
+        grammarSnapshot: GrammarResult? = nil,
+        countsLearningEncounter: Bool
     ) {
         activeResultSnapshots[action.id] = LingobarStoredResultSnapshot(
             result: result,
@@ -2067,16 +2139,79 @@ final class LingobarViewModel: ObservableObject {
         ) else {
             return
         }
+        if learningLookupStore != nil {
+            record.usesLearningLookupLedger = true
+        }
         record.resultSnapshots.merge(activeResultSnapshots) { _, new in new }
         if let records = try? historyStore.append(record),
            let mergedRecord = records.first(where: { $0.sourceText == record.sourceText || $0.id == record.id }) {
             currentHistoryRecord = mergedRecord
+            if countsLearningEncounter {
+                recordLearningEncounter(record, historyID: mergedRecord.id, history: records)
+            }
         } else {
             currentHistoryRecord = record
         }
     }
 
-    private func systemPrompt(for action: LingobarActionDescriptor) -> String {
+    private func beginLearningEncounter(_ enabled: Bool) {
+        pendingLearningEncounter = enabled && learningLookupStore != nil ? UUID() : nil
+        learningRepeatHint = nil
+    }
+
+    private func recordLearningEncounter(
+        _ record: LingobarHistoryRecord,
+        historyID: UUID,
+        history: [LingobarHistoryRecord]
+    ) {
+        guard mode == .selection, let id = pendingLearningEncounter, let learningLookupStore else { return }
+        let lookup = CorpusLookup(id: id, historyID: historyID, record: record)
+        do {
+            let lookups = try learningLookupStore.append(lookup, retaining: Set(history.map(\.id)))
+            pendingLearningEncounter = nil
+            let index = CorpusIndex(history: history, collection: [], lookups: lookups)
+            let candidates = Set(lookup.expressionIDs)
+            learningRepeatHint = index.entries
+                .filter { candidates.contains($0.id) }
+                .compactMap { index.repeatHint(for: $0.expression, excluding: id) }
+                .max { $0.lastEncounteredAt < $1.lastEncounteredAt }
+        } catch {
+            status = "AI 完成 · 遇见记录未保存"
+        }
+    }
+
+    /// Invalidate copies held by the floating panel when library content is removed.
+    @discardableResult
+    func discardLearningContent(matching sourceText: String?) -> Bool {
+        let key = sourceText.map(CorpusExpression.key)
+        func matches(_ text: String) -> Bool { key == nil || CorpusExpression.key(for: text) == key }
+
+        for requestKey in Array(grammarRequests.keys) where matches(requestKey.sourceText) {
+            grammarRequests.removeValue(forKey: requestKey)?.cancel()
+        }
+        grammarCacheKeys.removeAll { cacheKey in
+            guard matches(cacheKey.sourceText) else { return false }
+            grammarResultCache.removeValue(forKey: cacheKey)
+            return true
+        }
+        savedPhrases = (try? store.load()) ?? []
+        guard matches(activeText) else {
+            if let id = recentCollectedPhraseID, !savedPhrases.contains(where: { $0.id == id }) {
+                resetCollectionFeedback()
+            }
+            return false
+        }
+        present(selection: nil, recordsLearningEncounter: false, prefillsClipboard: false)
+        selectedText = ""
+        return true
+    }
+
+    private static func isSingleEnglishWord(_ text: String) -> Bool {
+        text.trimmingCharacters(in: .whitespacesAndNewlines)
+            .range(of: #"^[A-Za-z]+(?:['’-][A-Za-z]+)*$"#, options: .regularExpression) != nil
+    }
+
+    private func systemPrompt(for action: LingobarActionDescriptor, text: String) -> String {
         let schema = """
         Return ONLY JSON with this schema:
         {"title":"\(action.title)","summary":"...","rows":[{"label":"...","value":"..."}],"chips":["..."],"moreActionTitle":"\(action.moreActionTitle)","defaultCollectionItem":{"title":"...","note":"...","type":"短语|英文|例句|句型|文本"}}
@@ -2092,6 +2227,14 @@ final class LingobarViewModel: ObservableObject {
         }
 
         return switch action.builtInAction {
+        case .translate where Self.isSingleEnglishWord(text):
+            """
+            You are Lingobar, an English–Chinese dictionary. Explain the single English word in Simplified Chinese.
+            Put its main meanings in summary. Return two rows in order: 释义 (common meanings) and 词性 (parts of speech in Chinese).
+            Use natural explanations and distinguish meanings when the word has multiple common uses.
+            Set defaultCollectionItem title to the English word, note to its main Chinese meanings and part of speech, and type to 英文.
+            \(schema)
+            """
         case .translate:
             """
             You are Lingobar, a concise English learning assistant. Translate the user's text into Chinese.
@@ -2154,6 +2297,9 @@ final class LingobarViewModel: ObservableObject {
         if let providerError = error as? OpenAICompatibleError {
             switch providerError {
             case .server(let statusCode, _):
+                if statusCode == 429 || (500...599).contains(statusCode) {
+                    return "AI 服务暂时不可用（HTTP \(statusCode)），请稍后重试。"
+                }
                 return "AI 请求失败（HTTP \(statusCode)），请检查 token、base URL 和 model。"
             case .unusableConfiguration:
                 return "AI 设置不完整，请检查 token、base URL 和 model。"

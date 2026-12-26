@@ -6,7 +6,15 @@ struct LingoPeekApp: App {
 
     var body: some Scene {
         Settings {
-            SettingsView()
+            if AppSettings.isLearningPreview {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("LingoPeek 离线预览").font(.headline)
+                    Text("请在学习首页使用模拟划词。Hub 设置中可清空预览数据。")
+                }
+                .padding(24)
+            } else {
+                SettingsView()
+            }
         }
     }
 }

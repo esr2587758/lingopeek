@@ -1,9 +1,13 @@
 import AppKit
+import Combine
 import Carbon.HIToolbox
 import LingobarCore
 import SwiftUI
 
 enum LingobarHubSection: String, CaseIterable, Identifiable {
+    case home
+    case review
+    case corpus
     case collection
     case history
     case settings
@@ -12,6 +16,9 @@ enum LingobarHubSection: String, CaseIterable, Identifiable {
 
     var title: String {
         switch self {
+        case .home: "学习首页"
+        case .review: "复习"
+        case .corpus: "语料"
         case .collection: "收藏"
         case .history: "历史"
         case .settings: "设置"
@@ -20,6 +27,9 @@ enum LingobarHubSection: String, CaseIterable, Identifiable {
 
     var subtitle: String {
         switch self {
+        case .home: "今日与近七天"
+        case .review: "间隔练习"
+        case .corpus: "词与原句"
         case .collection: "保存的表达"
         case .history: "近期处理"
         case .settings: "偏好与权限"
@@ -28,6 +38,9 @@ enum LingobarHubSection: String, CaseIterable, Identifiable {
 
     var symbolName: String {
         switch self {
+        case .home: "house.fill"
+        case .review: "rectangle.on.rectangle"
+        case .corpus: "text.book.closed"
         case .collection: "star.fill"
         case .history: "clock.arrow.circlepath"
         case .settings: "gearshape.fill"
@@ -37,7 +50,17 @@ enum LingobarHubSection: String, CaseIterable, Identifiable {
 
 @MainActor
 final class LingobarHubState: ObservableObject {
-    @Published var selectedSection: LingobarHubSection = .collection
+    @Published var selectedSection: LingobarHubSection = .home {
+        didSet {
+            if selectedSection != oldValue {
+                toastToken = UUID()
+                toastMessage = nil
+            }
+        }
+    }
+    @Published var selectedCorpusID: UUID?
+    @Published private(set) var corpus = CorpusIndex(history: [], collection: [])
+    @Published private(set) var lookups: [CorpusLookup] = []
     @Published var collectionItems: [LingobarHubLibraryItem] = []
     @Published var historyItems: [LingobarHubLibraryItem] = []
     @Published var selectedCollectionID: UUID?
@@ -50,17 +73,17 @@ final class LingobarHubState: ObservableObject {
     @Published var revealToken = false
     @Published var toastMessage: String?
 
-    private let phraseStore: PhraseStore
-    private let historyStore: LingobarHistoryStore
+    let learning: LearningSharedData
+    var onDeleteLearningContent: ((String?) -> Void)?
     private var toastToken = UUID()
 
-    init(
-        phraseStore: PhraseStore = PhraseStore.defaultStore(),
-        historyStore: LingobarHistoryStore = LingobarHistoryStore.defaultStore()
-    ) {
-        self.phraseStore = phraseStore
-        self.historyStore = historyStore
+    init(learning: LearningSharedData = LearningSharedData()) {
+        self.learning = learning
         refresh()
+    }
+
+    var growthDashboard: GrowthDashboard {
+        learning.dashboard(corpus: corpus, lookups: lookups, collection: collectionItems, history: historyItems)
     }
 
     private static func initialSettingsSectionID() -> LingobarSettingsSectionID {
@@ -72,7 +95,7 @@ final class LingobarHubState: ObservableObject {
         switch selectedSection {
         case .collection:
             filteredCollectionItems.first { $0.id == selectedCollectionID } ?? filteredCollectionItems.first
-        case .history, .settings:
+        case .home, .review, .corpus, .history, .settings:
             nil
         }
     }
@@ -118,12 +141,15 @@ final class LingobarHubState: ObservableObject {
 
     func refreshLibrary() {
         do {
-            let phrases = try phraseStore.load()
-            let records = try historyStore.load()
+            let phrases = try learning.phrases.load()
+            let records = try learning.history.load()
             collectionItems = LingobarHubLibrary.collectionItems(from: phrases)
                 .sorted { $0.createdAt > $1.createdAt }
             historyItems = LingobarHubLibrary.historyItems(from: records)
                 .sorted { $0.updatedAt > $1.updatedAt }
+            let loadedLookups = (try? learning.lookups.load()) ?? []
+            if lookups != loadedLookups { lookups = loadedLookups }
+            corpus = CorpusIndex(history: records, collection: phrases, lookups: loadedLookups)
             if selectedCollectionID == nil || !collectionItems.contains(where: { $0.id == selectedCollectionID }) {
                 selectedCollectionID = collectionItems.first?.id
             }
@@ -149,7 +175,7 @@ final class LingobarHubState: ObservableObject {
     }
 
     func copy(_ item: LingobarHubLibraryItem) {
-        let pasteboard = NSPasteboard.general
+        let pasteboard = AppSettings.actionPasteboard
         pasteboard.clearContents()
         pasteboard.setString(item.copyText.isEmpty ? item.visibleText : item.copyText, forType: .string)
         flash("已复制")
@@ -157,26 +183,67 @@ final class LingobarHubState: ObservableObject {
 
     func delete(_ item: LingobarHubLibraryItem) {
         do {
-            switch item.kind {
-            case .collection:
-                var phrases = try phraseStore.load()
-                phrases.removeAll { $0.id == item.id }
-                try phraseStore.save(phrases)
-                selectedCollectionID = nil
-            case .history:
-                _ = try historyStore.delete(id: item.id)
-                selectedHistoryID = nil
-            }
+            try learning.delete(item)
+            onDeleteLearningContent?(item.sourceText)
             refreshLibrary()
             flash("已删除")
         } catch {
+            refreshLibrary()
             flash("删除失败")
+        }
+    }
+
+    func clearLearningData() {
+        do {
+            try learning.clear()
+            onDeleteLearningContent?(nil)
+            selectedCorpusID = nil
+            flash("已清空本地学习资料")
+        } catch {
+            onDeleteLearningContent?(nil)
+            flash("未能清空全部资料，请重试")
+        }
+        refreshLibrary()
+    }
+
+    func showCorpus(_ id: UUID?) {
+        selectedCorpusID = id
+        selectedSection = .corpus
+    }
+
+    func startReview() {
+        selectedSection = .review
+        learning.review.startPractice()
+    }
+
+    func openGrowthSource(_ source: GrowthSource) {
+        switch source.id.kind {
+        case .corpus:
+            showCorpus(source.id.recordID)
+        case .collection:
+            collectionQuery = ""
+            collectionFilter = .all
+            selectedCollectionID = source.id.recordID
+            selectedSection = .collection
+        case .history:
+            selectedHistoryID = source.id.recordID
+            selectedSection = .history
+        }
+    }
+
+    func addCorpusToReview(_ entry: CorpusEntry, _ context: CorpusContext?) {
+        let material = learning.material(for: entry, selected: context)
+        let queued = learning.review.snapshot.card(for: material) != nil
+        if learning.review.enqueue(material) {
+            flash(queued ? "此表达已在复习队列" : "已加入复习")
+        } else {
+            flash("加入复习失败，可重试")
         }
     }
 
     func saveHistoryItem(_ item: LingobarHubLibraryItem) {
         do {
-            _ = try historyStore.setSaved(id: item.id)
+            _ = try learning.history.setSaved(id: item.id)
             selectedHistoryID = item.id
             refreshLibrary()
             flash("已保存")
@@ -438,6 +505,9 @@ struct LingobarHubView: View {
     var onClose: () -> Void
     var onOpenAccessibility: () -> Void
     var onRelaunch: (LingobarHubLibraryItem) -> Void
+    var onPreviewSelection: ((String) -> Void)?
+
+    @Environment(\.colorScheme) private var scheme
 
     private let sidebarWidth: CGFloat = 188
     private let detailWidth: CGFloat = 320
@@ -445,34 +515,34 @@ struct LingobarHubView: View {
     private let permissionRefreshTimer = Timer.publish(every: 1, on: .main, in: .common).autoconnect()
 
     var body: some View {
-        ZStack(alignment: .topTrailing) {
-            RoundedRectangle(cornerRadius: 18, style: .continuous)
-                .fill(HubColor.window)
-                .overlay(
-                    RoundedRectangle(cornerRadius: 18, style: .continuous)
-                        .stroke(HubColor.hairline, lineWidth: 1)
-                )
-                .shadow(color: .black.opacity(0.36), radius: 28, x: 0, y: 18)
-
+        let readingPalette = state.selectedSection == .corpus ? HubReadingPalette(scheme: scheme) : nil
+        let windowShape = RoundedRectangle(cornerRadius: 18, style: .continuous)
+        return ZStack(alignment: .topTrailing) {
             HStack(spacing: 0) {
                 HubSidebar(
                     selectedSection: $state.selectedSection,
                     collectionCount: state.collectionItems.count,
                     historyCount: state.historyItems.count,
-                    isSetupReady: state.settings.settingsSetupGate.isReady,
-                    onClose: onClose
+                    reviewCount: state.learning.review.dueCount,
+                    isSetupReady: onPreviewSelection != nil || state.settings.settingsSetupGate.isReady,
+                    onClose: onClose,
+                    readingPalette: readingPalette
                 )
-                .frame(width: sidebarWidth)
+                .frame(width: readingPalette == nil ? sidebarWidth : sidebarWidth + 10)
+                .padding(.top, 10)
+                .padding(.bottom, 10)
+                .padding(.leading, readingPalette == nil ? 10 : 0)
 
                 Rectangle()
-                    .fill(HubColor.hairline)
+                    .fill(readingPalette?.line ?? HubColor.hairline)
                     .frame(width: 1)
-                    .padding(.vertical, 10)
+                    .padding(.vertical, readingPalette == nil ? 20 : 0)
+                    .accessibilityHidden(true)
 
                 content
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .padding(readingPalette == nil ? [.top, .bottom, .trailing] : [], 10)
             }
-            .padding(10)
 
             if let toastMessage = state.toastMessage {
                 Text(toastMessage)
@@ -487,10 +557,17 @@ struct LingobarHubView: View {
                     .padding(.top, 18)
                     .padding(.trailing, 22)
                     .transition(.opacity)
+                    .allowsHitTesting(false)
             }
         }
-        .frame(width: 920, height: 624)
-        .background(Color.clear)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(readingPalette?.sidebar ?? HubColor.window)
+        .clipShape(windowShape)
+        .overlay {
+            windowShape
+                .strokeBorder(readingPalette?.line ?? HubColor.hairline)
+                .allowsHitTesting(false)
+        }
         .onAppear {
             state.refresh()
         }
@@ -512,6 +589,45 @@ struct LingobarHubView: View {
     @ViewBuilder
     private var content: some View {
         switch state.selectedSection {
+        case .home:
+            VStack(spacing: 0) {
+                if let onPreviewSelection {
+                    HStack {
+                        Text("离线预览")
+                            .font(.caption)
+                            .foregroundStyle(HubColor.secondaryText)
+                        Spacer()
+                        Menu {
+                            ForEach(LearningSharedPreview.examples, id: \.self) { example in
+                                Button(example) { onPreviewSelection(example) }
+                            }
+                        } label: {
+                            Label("模拟划词", systemImage: "cursorarrow.rays")
+                        }
+                        .fixedSize()
+                        .accessibilityIdentifier("learning.preview.selection")
+                    }
+                    .padding(.horizontal, 20)
+                    .padding(.top, 12)
+                }
+                GrowthHomeView(
+                    dashboard: state.growthDashboard,
+                    onStartReview: state.startReview,
+                    onOpenSource: state.openGrowthSource,
+                    onBrowseCollection: { state.selectedSection = .collection },
+                    onBrowseCorpus: { state.showCorpus(nil) }
+                )
+            }
+        case .review:
+            ReviewView(model: state.learning.review)
+                .environment(\.colorScheme, .dark)
+        case .corpus:
+            CorpusView(
+                index: state.corpus,
+                selectedEntryID: state.selectedCorpusID,
+                onRevisit: revisit,
+                onAddToReview: state.addCorpusToReview
+            )
         case .collection:
             LibraryPane(
                 title: "收藏",
@@ -528,7 +644,13 @@ struct LingobarHubView: View {
                 onCopy: state.copy,
                 onDelete: state.delete,
                 onRelaunch: onRelaunch,
-                onCollect: nil
+                onCollect: nil,
+                reviewButton: { item in
+                    ReviewEnqueueButton(
+                        model: state.learning.review,
+                        material: state.learning.material(for: item, in: state.corpus)
+                    )
+                }
             )
         case .history:
             HubHistoryPane(
@@ -547,20 +669,38 @@ struct LingobarHubView: View {
             )
         }
     }
+
+    private func revisit(_ reference: CorpusReference) {
+        state.refreshLibrary()
+        let item: LingobarHubLibraryItem? = switch reference {
+        case .history(let id): state.historyItems.first { $0.id == id }
+        case .collection(let id): state.collectionItems.first { $0.id == id }
+        }
+        guard let item else { return }
+        if item.resultSnapshots.isEmpty {
+            state.openGrowthSource(
+                GrowthSource(id: .init(kind: item.kind == .history ? .history : .collection, recordID: item.id), text: item.title)
+            )
+        } else {
+            onRelaunch(item)
+        }
+    }
 }
 
 private struct HubSidebar: View {
     @Binding var selectedSection: LingobarHubSection
     var collectionCount: Int
     var historyCount: Int
+    var reviewCount: Int
     var isSetupReady: Bool
     var onClose: () -> Void
+    var readingPalette: HubReadingPalette?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
             HStack(spacing: 10) {
                 Circle()
-                    .fill(HubColor.accent)
+                    .fill(readingPalette?.emphasis ?? HubColor.accent)
                     .frame(width: 28, height: 28)
                     .overlay(
                         Text("L")
@@ -570,44 +710,63 @@ private struct HubSidebar: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Lingobar")
                         .font(.system(size: 16, weight: .semibold))
-                        .foregroundStyle(HubColor.primaryText)
+                        .foregroundStyle(readingPalette == nil ? HubColor.primaryText : .primary)
                         .lineLimit(1)
-                        .minimumScaleFactor(0.9)
+                        .fixedSize(horizontal: true, vertical: false)
                     Text("Hub")
                         .font(.system(size: 11, weight: .medium))
-                        .foregroundStyle(HubColor.secondaryText)
+                        .foregroundStyle(readingPalette == nil ? HubColor.secondaryText : .secondary)
                 }
                 .layoutPriority(1)
-                Spacer()
-                HubIconButton(systemName: "xmark", help: "关闭", action: onClose)
+                Spacer(minLength: 0)
+                HubIconButton(
+                    systemName: "xmark", help: "关闭", action: onClose, readingPalette: readingPalette
+                )
             }
             .padding(.horizontal, 10)
             .padding(.top, 6)
 
             VStack(alignment: .leading, spacing: 7) {
-                HubSectionLabel("我的内容")
+                HubSectionLabel("学习", readingPalette: readingPalette)
+                ForEach([LingobarHubSection.home, .review, .corpus]) { section in
+                    HubSidebarButton(
+                        section: section,
+                        count: section == .review && reviewCount > 0 ? reviewCount : nil,
+                        isSelected: selectedSection == section,
+                        readingPalette: readingPalette
+                    ) {
+                        selectedSection = section
+                    }
+                }
+            }
+
+            VStack(alignment: .leading, spacing: 7) {
+                HubSectionLabel("我的内容", readingPalette: readingPalette)
                 HubSidebarButton(
                     section: .collection,
                     count: collectionCount,
-                    isSelected: selectedSection == .collection
+                    isSelected: selectedSection == .collection,
+                    readingPalette: readingPalette
                 ) {
                     selectedSection = .collection
                 }
                 HubSidebarButton(
                     section: .history,
                     count: historyCount,
-                    isSelected: selectedSection == .history
+                    isSelected: selectedSection == .history,
+                    readingPalette: readingPalette
                 ) {
                     selectedSection = .history
                 }
             }
 
             VStack(alignment: .leading, spacing: 7) {
-                HubSectionLabel("应用")
+                HubSectionLabel("应用", readingPalette: readingPalette)
                 HubSidebarButton(
                     section: .settings,
                     count: nil,
-                    isSelected: selectedSection == .settings
+                    isSelected: selectedSection == .settings,
+                    readingPalette: readingPalette
                 ) {
                     selectedSection = .settings
                 }
@@ -621,13 +780,13 @@ private struct HubSidebar: View {
                     .frame(width: 8, height: 8)
                 Text(isSetupReady ? "已就绪" : "需完成必填项")
                     .font(.system(size: 12, weight: .medium))
-                    .foregroundStyle(HubColor.secondaryText)
+                    .foregroundStyle(readingPalette == nil ? HubColor.secondaryText : .secondary)
             }
             .padding(.horizontal, 12)
             .padding(.bottom, 6)
         }
         .padding(.vertical, 10)
-        .padding(.horizontal, 6)
+        .padding(.horizontal, readingPalette == nil ? 6 : 13)
     }
 }
 
@@ -635,31 +794,34 @@ private struct HubSidebarButton: View {
     var section: LingobarHubSection
     var count: Int?
     var isSelected: Bool
+    var readingPalette: HubReadingPalette?
     var action: () -> Void
+
+    private var secondaryText: Color { readingPalette == nil ? HubColor.secondaryText : .secondary }
 
     var body: some View {
         Button(action: action) {
             HStack(spacing: 10) {
                 Image(systemName: section.symbolName)
                     .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(isSelected ? HubColor.accentText : HubColor.secondaryText)
+                    .foregroundStyle(isSelected ? (readingPalette?.accent ?? HubColor.accentText) : secondaryText)
                     .frame(width: 18)
                 VStack(alignment: .leading, spacing: 2) {
                     Text(section.title)
                         .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(HubColor.primaryText)
+                        .foregroundStyle(readingPalette == nil ? HubColor.primaryText : .primary)
                     Text(section.subtitle)
                         .font(.system(size: 10, weight: .medium))
-                        .foregroundStyle(HubColor.tertiaryText)
+                        .foregroundStyle(readingPalette == nil ? HubColor.tertiaryText : .secondary)
                 }
                 Spacer(minLength: 4)
                 if let count {
                     Text("\(count)")
                         .font(.system(size: 10, weight: .bold))
-                        .foregroundStyle(isSelected ? HubColor.accentText : HubColor.tertiaryText)
+                        .foregroundStyle(isSelected ? (readingPalette?.accent ?? HubColor.accentText) : secondaryText)
                         .padding(.horizontal, 7)
                         .padding(.vertical, 3)
-                        .background(Capsule().fill(HubColor.chip))
+                        .background(Capsule().fill(readingPalette?.paper ?? HubColor.chip))
                 }
             }
             .padding(.horizontal, 10)
@@ -667,10 +829,11 @@ private struct HubSidebarButton: View {
             .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
             .background(
                 RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .fill(isSelected ? HubColor.selectedFill : Color.clear)
+                    .fill(isSelected ? (readingPalette?.selection ?? HubColor.selectedFill) : .clear)
             )
         }
         .buttonStyle(.plain)
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
         .padding(.horizontal, 2)
     }
 }
@@ -904,6 +1067,7 @@ private struct LibraryPane: View {
     var onDelete: (LingobarHubLibraryItem) -> Void
     var onRelaunch: (LingobarHubLibraryItem) -> Void
     var onCollect: ((LingobarHubLibraryItem) -> Void)?
+    var reviewButton: ((LingobarHubLibraryItem) -> ReviewEnqueueButton)?
     var trailingToolbar: AnyView
 
     init(
@@ -922,6 +1086,7 @@ private struct LibraryPane: View {
         onDelete: @escaping (LingobarHubLibraryItem) -> Void,
         onRelaunch: @escaping (LingobarHubLibraryItem) -> Void,
         onCollect: ((LingobarHubLibraryItem) -> Void)?,
+        reviewButton: ((LingobarHubLibraryItem) -> ReviewEnqueueButton)? = nil,
         trailingToolbar: AnyView = AnyView(EmptyView())
     ) {
         self.title = title
@@ -939,6 +1104,7 @@ private struct LibraryPane: View {
         self.onDelete = onDelete
         self.onRelaunch = onRelaunch
         self.onCollect = onCollect
+        self.reviewButton = reviewButton
         self.trailingToolbar = trailingToolbar
     }
 
@@ -1016,7 +1182,8 @@ private struct LibraryPane: View {
                 onCopy: onCopy,
                 onDelete: onDelete,
                 onRelaunch: onRelaunch,
-                onCollect: onCollect
+                onCollect: onCollect,
+                reviewButton: reviewButton
             )
         }
     }
@@ -1097,6 +1264,7 @@ private struct HubItemDetailPane: View {
     var onDelete: (LingobarHubLibraryItem) -> Void
     var onRelaunch: (LingobarHubLibraryItem) -> Void
     var onCollect: ((LingobarHubLibraryItem) -> Void)?
+    var reviewButton: ((LingobarHubLibraryItem) -> ReviewEnqueueButton)?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
@@ -1152,6 +1320,11 @@ private struct HubItemDetailPane: View {
                     }
                     .buttonStyle(HubPrimaryButtonStyle())
 
+                    if let reviewButton {
+                        reviewButton(item)
+                            .buttonStyle(HubSecondaryButtonStyle())
+                    }
+
                     if let onCollect, item.kind == .history {
                         Button {
                             onCollect(item)
@@ -1179,6 +1352,7 @@ private struct HubItemDetailPane: View {
 private struct HubSettingsPane: View {
     @ObservedObject var state: LingobarHubState
     var onOpenAccessibility: () -> Void
+    @State private var confirmsLearningClear = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -1228,15 +1402,40 @@ private struct HubSettingsPane: View {
         case .general:
             GeneralSettingsSection(state: state)
         case .ai:
-            AISettingsSection(state: state)
+            if AppSettings.isLearningPreview {
+                Text("离线预览使用内置示例，无需连接 AI 服务。")
+                    .foregroundStyle(HubColor.secondaryText)
+            } else {
+                AISettingsSection(state: state)
+            }
         case .permissions:
-            PermissionsSettingsSection(state: state, onOpenAccessibility: onOpenAccessibility)
+            if AppSettings.isLearningPreview {
+                Text("请从学习首页模拟划词。离线预览无需辅助功能权限。")
+                    .foregroundStyle(HubColor.secondaryText)
+            } else {
+                PermissionsSettingsSection(state: state, onOpenAccessibility: onOpenAccessibility)
+            }
         case .trigger:
             TriggerSettingsSection(state: state)
         case .actions:
             ActionsSettingsSection(state: state)
         case .collection:
             CollectionSettingsSection(state: state)
+            HubSettingsGroup(title: "本地学习资料") {
+                Text("可清空此应用中的历史、收藏、语料遇见记录、复习卡片和评分。")
+                    .font(.system(size: 12))
+                    .foregroundStyle(HubColor.secondaryText)
+                Button("清空本地学习资料…", role: .destructive) {
+                    confirmsLearningClear = true
+                }
+                .accessibilityIdentifier("learning.clear")
+                .alert("清空本地学习资料？", isPresented: $confirmsLearningClear) {
+                    Button("取消", role: .cancel) {}
+                    Button("清空", role: .destructive, action: state.clearLearningData)
+                } message: {
+                    Text("历史、收藏、查词记录、复习卡片及评分都会删除。此操作无法撤销。")
+                }
+            }
         case .about:
             AboutSettingsSection()
         }
@@ -1351,6 +1550,16 @@ private struct AISettingsSection: View {
                     )
                 )
             }
+        }
+
+        HubSettingsGroup(title: "发送与本地历史") {
+            Text("发送给 AI：\(AppSettings.aiSendingDescription)")
+                .font(.system(size: 12))
+                .foregroundStyle(HubColor.secondaryText)
+            HubDivider()
+            Text("本地历史：\(AppSettings.localHistoryDescription)")
+                .font(.system(size: 12))
+                .foregroundStyle(HubColor.secondaryText)
         }
 
         HubSettingsGroup(title: "API Key") {
@@ -2222,16 +2431,17 @@ private struct HubIconButton: View {
     var systemName: String
     var help: String
     var action: () -> Void
+    var readingPalette: HubReadingPalette? = nil
 
     var body: some View {
         Button(action: action) {
             Image(systemName: systemName)
                 .font(.system(size: 12, weight: .semibold))
-                .foregroundStyle(HubColor.secondaryText)
+                .foregroundStyle(readingPalette == nil ? HubColor.secondaryText : .secondary)
                 .frame(width: 26, height: 26)
                 .background(
                     RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .fill(HubColor.chip)
+                        .fill(readingPalette?.paper ?? HubColor.chip)
                 )
         }
         .buttonStyle(.plain)
@@ -2282,15 +2492,17 @@ private struct HubEmptyState: View {
 
 private struct HubSectionLabel: View {
     var title: String
+    var readingPalette: HubReadingPalette?
 
-    init(_ title: String) {
+    init(_ title: String, readingPalette: HubReadingPalette? = nil) {
         self.title = title
+        self.readingPalette = readingPalette
     }
 
     var body: some View {
         Text(title)
             .font(.system(size: 10, weight: .bold))
-            .foregroundStyle(HubColor.tertiaryText)
+            .foregroundStyle(readingPalette == nil ? HubColor.tertiaryText : .secondary)
             .textCase(.uppercase)
             .padding(.horizontal, 12)
     }

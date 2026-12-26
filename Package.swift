@@ -54,6 +54,10 @@ let package = Package(
                 "LingobarCore",
                 "LingobarUI"
             ]
+        ),
+        .testTarget(
+            name: "LingoPeekWorkflowTests",
+            dependencies: ["LingoPeekApp", "LingobarCore"]
         )
     ]
 )

@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import Carbon.HIToolbox
 import LingobarCore
 import SwiftUI
@@ -431,6 +432,11 @@ struct SettingsView: View {
                         }
                     }
                 }
+            }
+
+            SettingsGroup(title: "发送与本地历史") {
+                SettingsRow(title: "发送给 AI", description: AppSettings.aiSendingDescription) { EmptyView() }
+                SettingsRow(title: "本地历史", description: AppSettings.localHistoryDescription) { EmptyView() }
             }
         }
     }
@@ -925,6 +931,10 @@ struct SettingsView: View {
     }
 
     private func testAIConnection() {
+        if AppSettings.isLearningPreview {
+            aiConnectionTestState = .success("离线预览使用内置示例。")
+            return
+        }
         let configuration = draftAIConfiguration
         guard configuration.isUsable else {
             aiConnectionTestState = .failure("请先填写 API Key、Base URL 和模型。")
@@ -1003,6 +1013,7 @@ struct SettingsView: View {
     }
 
     private func openAccessibilitySettings() {
+        guard !AppSettings.isLearningPreview else { return }
         if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
             NSWorkspace.shared.open(url)
         }

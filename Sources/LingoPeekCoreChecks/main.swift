@@ -1692,7 +1692,8 @@ func checkLingobarViewModelHistoryRecordingSourceGate() throws {
 
     try check(source.contains("private let historyStore: LingobarHistoryStore"), "view model should own an injected history store")
     try check(
-        source.contains("init(store: PhraseStore = .defaultStore(), historyStore: LingobarHistoryStore = .defaultStore())"),
+        source.contains("store: PhraseStore = AppSettings.makePhraseStore()") &&
+            source.contains("historyStore: LingobarHistoryStore = AppSettings.makeHistoryStore()"),
         "view model initializer should preserve PhraseStore default and add a default history store"
     )
     try check(source.contains("self.historyStore = historyStore"), "view model initializer should assign the injected history store")
@@ -2011,37 +2012,27 @@ func checkActionTabLearningInsightsSourceGate() throws {
     let runAI = try sourceRegion(viewModelSource, from: "private func runAIIfAvailable", to: "private func completeGrammarSpine")
     try check(
         runAI.contains("if action.builtInAction != .grammar") &&
-            runAI.contains("warmSharedLearningInsightsIfAvailable(for: text, aiClient: aiClient)") &&
-            runAI.contains("grammarRequests[grammarKey]"),
-        "non-grammar actions should warm the full grammar task while grammar actions own their visible grammar request"
+            runAI.contains("let cachedGrammar = grammarResultCache[key]") &&
+            runAI.contains("if let grammarKey {\n            let existingTask = grammarRequests[grammarKey]") &&
+            countOccurrences(of: "LingobarAICompletionDecoder.decodeGrammar(", in: runAI) == 1,
+        "non-grammar actions should only read cached grammar while grammar owns the staged request"
     )
     let completion = try sourceRegion(viewModelSource, from: "private func completeAIRequest", to: "private func failAIRequest")
     try check(
-        completion.contains("setSharedLearningInsights(from: grammar, key: grammarCacheKey)") &&
-            completion.contains("rememberGrammarResult(grammar, for: grammarCacheKey)") &&
-            !completion.contains("learningInsightsCache[grammarCacheKey]") &&
-            !completion.contains("grammar.applyingLearningInsights(cachedInsights)") &&
+        completion.contains("setSharedLearningInsights(from: grammar)") &&
+            runAI.contains("rememberGrammarResult(grammar, for: grammarKey)") &&
             !completion.contains("setSharedLearningInsights(from: structured"),
         "grammar completions should make the full grammar result canonical for cross-tab learning insights"
     )
-    let learningCache = try sourceRegion(viewModelSource, from: "private func warmSharedLearningInsightsIfAvailable", to: "private func recordCompletedHistory")
+    let learningCache = try sourceRegion(viewModelSource, from: "private func rememberGrammarResult", to: "private func recordCompletedHistory")
     try check(
-        learningCache.contains("grammarResultCache[grammarKey]") &&
-            learningCache.contains("grammarRequests[grammarKey] ?? Task.detached") &&
-            learningCache.contains("LingobarAICompletionDecoder.decodeGrammar") &&
-            learningCache.contains("rememberGrammarResult(grammar, for: grammarKey)") &&
-            learningCache.contains("setSharedLearningInsights(from: grammar, key: grammarKey)") &&
+        learningCache.contains("grammarResultCache[key] = grammar") &&
+            learningCache.contains("let insights = grammar.learningInsights") &&
             learningCache.contains("updateCurrentGrammarResultLearningInsights") &&
             learningCache.contains("resetSharedLearningInsights") &&
             !learningCache.contains("learningInsightsCache") &&
             !learningCache.contains("decodeGrammarLearningInsights"),
         "shared learning insights should be populated from the cached full grammar request and applied to grammar snapshots"
-    )
-    let grammarCache = try sourceRegion(viewModelSource, from: "private func rememberGrammarResult", to: "private func setSharedLearningInsights(from grammar")
-    try check(
-        grammarCache.contains("setSharedLearningInsights(from: grammar, key: key)") &&
-            !grammarCache.contains("rememberLearningInsights"),
-        "full grammar results should be the canonical cross-tab learning cache"
     )
 }
 
@@ -2058,7 +2049,7 @@ func checkFollowUpThreadMemorySourceGate() throws {
 
     try check(
         viewModelSource.contains("struct LingobarFollowUpExchange") &&
-            viewModelSource.contains("@Published var followUpThread: [LingobarFollowUpExchange]"),
+            viewModelSource.contains("@Published private(set) var followUpThread: [LingobarFollowUpExchange]"),
         "follow-up pane should keep a thread of exchanges instead of a single question/answer pair"
     )
 
@@ -2086,8 +2077,8 @@ func checkFollowUpThreadMemorySourceGate() throws {
     let togglePane = try sourceRegion(viewModelSource, from: "func toggleFollowUpPane", to: "func closeFollowUp")
     try check(
         !togglePane.contains("resetFollowUpThread()") &&
-            togglePane.contains("if !hasFollowUpExchange"),
-        "opening the follow-up pane should preserve the current session thread"
+            !togglePane.contains("isFollowUpContextAnchored = true"),
+        "opening the follow-up pane should preserve its mode and current session thread"
     )
     let closePane = try sourceRegion(viewModelSource, from: "func closeFollowUp", to: "func toggleFollowUpContextAnchor")
     try check(
@@ -2096,8 +2087,8 @@ func checkFollowUpThreadMemorySourceGate() throws {
     )
     let toggleAnchor = try sourceRegion(viewModelSource, from: "func toggleFollowUpContextAnchor", to: "func submitFollowUp")
     try check(
-        !toggleAnchor.contains("resetFollowUpThread()"),
-        "toggling follow-up context anchoring should not erase the current session thread"
+        toggleAnchor.contains("resetFollowUpThread()"),
+        "changing the sending scope should start a new follow-up thread"
     )
     let performAction = try sourceRegion(viewModelSource, from: "func perform", to: "func submitInput")
     try check(
@@ -2264,8 +2255,9 @@ func checkLingobarHubShellSourceGate() throws {
 
     try check(windowSource.contains("LingobarHubWindowController"), "native Hub should have a window controller")
     try check(windowSource.contains("static let hubSize = NSSize(width: 920, height: 624)"), "Hub window should match the reference 920x624 frame")
-    try check(windowSource.contains("window.setContentSize(LingobarHubWindow.hubSize)"), "Hub should enforce its reference content size whenever shown")
-    try check(windowSource.contains("static let sidebarWidth: CGFloat = 188"), "Hub shell should preserve the 188px sidebar")
+    try check(windowSource.contains("styleMask: [.borderless, .resizable]"), "Hub should be resizable")
+    try check(windowSource.contains("window.contentMinSize = NSSize"), "Hub should protect its minimum reading size")
+    try check(viewSource.contains("private let sidebarWidth: CGFloat = 188"), "Hub should preserve its reference sidebar width")
     try check(windowSource.contains("window.isMovableByWindowBackground = true"), "Hub window should be draggable by background")
     try check(viewSource.contains("private let detailWidth: CGFloat = 320"), "Hub shell should preserve the 320px detail column")
     try check(viewSource.contains("case collection") && viewSource.contains("case history") && viewSource.contains("case settings"), "Hub should model the three native sections")
@@ -2325,8 +2317,14 @@ func checkLingobarHubShellSourceGate() throws {
     try check(viewSource.contains("HubHotKeyRecorder("), "Hub settings should allow recording the Lingobar trigger hotkey")
     try check(viewSource.contains("func saveHotKey(_ hotKey: LingobarHotKey)"), "Hub settings should persist recorded hotkeys")
     try check(!viewSource.contains("HubSettingsHeader(title: \"通用\""), "Hub settings should not add duplicate per-section title headers")
-    try check(viewSource.contains("PhraseStore.defaultStore()"), "Hub collection should use the real phrase store")
-    try check(viewSource.contains("LingobarHistoryStore.defaultStore()"), "Hub history should use the real history store")
+    try check(
+        viewSource.contains("learning.phrases.load()") && controllerSource.contains("store: learning.phrases"),
+        "Hub collection and Lingobar should share the same collection store instance"
+    )
+    try check(
+        viewSource.contains("learning.history.load()") && controllerSource.contains("historyStore: learning.history"),
+        "Hub history and Lingobar should share the same history store instance"
+    )
     try check(viewSource.contains("LingobarHubLibrary.collectionItems"), "Hub should map saved phrases through the shared library adapter")
     try check(viewSource.contains("LingobarHubLibrary.historyItems"), "Hub should map history records through the shared library adapter")
     let hubContentSwitch = try sourceRegion(viewSource, from: "private var content: some View", to: "private struct HubSidebar")
@@ -2416,7 +2414,7 @@ func checkLingobarHubShellSourceGate() throws {
         controllerSource.contains("viewModel.setupGateStatus = AppSettings.setupGateStatus"),
         "controller activation refresh should update the setup gate status"
     )
-    try check(controllerSource.contains("hubWindowController.show(section: .collection)"), "menu should expose the Hub collection entry")
+    try check(controllerSource.contains("hubWindowController.show(section: .home)"), "menu should open the learning home")
     try check(controllerSource.contains("presentFromHub(_ item: LingobarHubLibraryItem)"), "Hub detail items should be able to relaunch Lingobar")
     let hubRelaunchCallback = try sourceRegion(windowSource, from: "onRelaunch: { [weak self] item in", to: "self.window = window")
     try check(
@@ -2857,6 +2855,15 @@ func checkIssue15CustomActionSourceGate() throws {
         !selectionLauncherSource.contains("viewModel.selectedText") &&
             rootViewSource.contains("viewModel.mode == .launcher ? Self.launcherWidth : Self.mainWidth"),
         "selection launcher should keep the selected text private in a compact root surface"
+    )
+    try check(
+        selectionLauncherSource.contains("LauncherActionIcon(action: action)") &&
+            rootViewSource.contains("private struct GrammarLauncherGlyph") &&
+            rootViewSource.contains("private struct TranslationLauncherGlyph") &&
+            rootViewSource.contains("private struct PolishLauncherGlyph") &&
+            rootViewSource.contains("private struct RewriteLauncherGlyph") &&
+            rootViewSource.contains("Image(systemName: \"quote.bubble\")"),
+        "selection launcher should use the legible Set 3 action icon system"
     )
     try check(
         controllerSource.contains("private static let selectionPollInterval: TimeInterval = 0.15") &&

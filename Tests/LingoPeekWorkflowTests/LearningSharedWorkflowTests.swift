@@ -139,7 +139,7 @@ struct LearningSharedWorkflowTests {
         try LearningSharedScreenshots.hub("04-corpus-contexts.png", state: hub)
         if LearningSharedScreenshots.isEnabled {
             var revisited: LingobarHubLibraryItem?
-            try LearningSharedScreenshots.clickHub(CGPoint(x: 520, y: 394), state: hub) { revisited = $0 }
+            try LearningSharedScreenshots.clickHub(CGPoint(x: 486, y: 418), state: hub) { revisited = $0 }
             #expect(revisited?.sourceText == second)
             #expect(try data.lookups.load().count == 2)
         }
@@ -154,7 +154,7 @@ struct LearningSharedWorkflowTests {
         try LearningSharedScreenshots.hub("05-collection-enqueued.png", state: hub)
         if LearningSharedScreenshots.isEnabled {
             hub.showCorpus(entry.id)
-            try LearningSharedScreenshots.clickHub(CGPoint(x: 520, y: 200), state: hub)
+            try LearningSharedScreenshots.clickHub(CGPoint(x: 828, y: 170), state: hub)
             #expect(hub.toastMessage == "此表达已在复习队列")
         } else {
             hub.addCorpusToReview(entry, entry.contexts.first)

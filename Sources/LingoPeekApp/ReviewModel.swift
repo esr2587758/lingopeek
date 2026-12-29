@@ -334,10 +334,10 @@ struct ReviewPrompt {
         let before = text[..<match.lowerBound].suffix(80)
         let after = text[match.upperBound...].prefix(100)
         let prefix = before.startIndex == text.startIndex ? String(before)
-            : "…" + before.drop(while: { !$0.isWhitespace })
+            : "…" + String(before.drop(while: { !$0.isWhitespace }))
         let suffix = after.endIndex == text.endIndex ? String(after)
-            : after[..<(after.lastIndex(where: \.isWhitespace) ?? after.startIndex)] + "…"
-        return String(prefix + text[match] + suffix)
+            : String(after[..<(after.lastIndex(where: \.isWhitespace) ?? after.startIndex)]) + "…"
+        return prefix + String(text[match]) + suffix
     }
 }
 

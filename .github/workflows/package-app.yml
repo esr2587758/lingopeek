@@ -18,7 +18,7 @@ concurrency:
 jobs:
   package:
     name: Build and package LingoPeek.app
-    # Keep the preflight independent of the ARM runner pool used by release tags.
+    # Match the release toolchain and target architecture.
     runs-on: macos-26-intel
     env:
       PACKAGE_ARCH: arm64

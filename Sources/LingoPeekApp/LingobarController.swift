@@ -611,12 +611,12 @@ final class LingobarController: NSObject, NSWindowDelegate {
                 onSelectionBodyHeight: { [weak self] height in
                     // Size to the measured content on the next turn, outside SwiftUI layout.
                     DispatchQueue.main.async { [weak self] in
-                        guard let self, viewModel.mode == .selection, viewModel.canUseResult,
-                              viewModel.grammarResult == nil, height.isFinite, height > 0 else { return }
+                        guard let self, self.viewModel.mode == .selection, self.viewModel.canUseResult,
+                              self.viewModel.grammarResult == nil, height.isFinite, height > 0 else { return }
                         let measured = min(300, max(130, ceil(height)))
-                        guard selectionBodyHeight != measured else { return }
-                        selectionBodyHeight = measured
-                        resizePanelForCurrentState()
+                        guard self.selectionBodyHeight != measured else { return }
+                        self.selectionBodyHeight = measured
+                        self.resizePanelForCurrentState()
                     }
                 }
             )

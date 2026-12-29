@@ -8,6 +8,48 @@ import Testing
 @Suite(.serialized, .enabled(if: ProcessInfo.processInfo.environment["LINGOPEEK_QA_COMPONENT_TESTS"] == "1"))
 struct DesktopComponentTests {
     @Test
+    func dismissedLauncherIgnoresClicksUntilReselection() async throws {
+        let application = NSApplication.shared
+        _ = application.setActivationPolicy(.prohibited)
+        try #require(AppSettings.usesIsolatedUITestData)
+        try #require(ProcessInfo.processInfo.environment["LINGOPEEK_UI_TEST_SELECTION_FILE"] != nil)
+        let controller = LingobarController()
+        defer { controller.stop() }
+        let poll = try #require(NSEvent.keyEvent(
+            with: .keyUp, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: 0,
+            context: nil, characters: "c", charactersIgnoringModifiers: "c", isARepeat: false, keyCode: UInt16(kVK_ANSI_C)
+        ))
+        func gesture(endingAt x: CGFloat, clicks: Int = 1) throws {
+            for (type, position) in [(NSEvent.EventType.leftMouseDown, CGFloat(10)), (.leftMouseUp, x)] {
+                let event = try #require(NSEvent.mouseEvent(
+                    with: type, location: CGPoint(x: position, y: 20), modifierFlags: [], timestamp: 0,
+                    windowNumber: 0, context: nil, eventNumber: 0, clickCount: clicks, pressure: 1
+                ))
+                controller.handleSelectionEvent(event)
+            }
+            RunLoop.current.run(until: Date().addingTimeInterval(0.16))
+            controller.handleSelectionEvent(poll)
+        }
+
+        try gesture(endingAt: 85)
+        let panel = try await findPanel(in: application)
+        defer { panel.orderOut(nil) }
+        try capture("launcher-first.png", panel: panel)
+        try gesture(endingAt: 10)
+        #expect(!panel.isVisible)
+        try gesture(endingAt: 85)
+        try #require(panel.isVisible)
+        try LearningSharedScreenshots.click(CGPoint(x: 195, y: 23), in: panel)
+        try #require(!panel.isVisible)
+        try gesture(endingAt: 11)
+        controller.handleSelectionEvent(poll)
+        #expect(!panel.isVisible)
+        try gesture(endingAt: 10, clicks: 2)
+        #expect(panel.isVisible)
+        try capture("launcher-reselected.png", panel: panel)
+    }
+
+    @Test
     func inputPanelOnlyClosesWhenItLosesFocusWhileEmpty() async throws {
         let application = NSApplication.shared
         _ = application.setActivationPolicy(.prohibited)

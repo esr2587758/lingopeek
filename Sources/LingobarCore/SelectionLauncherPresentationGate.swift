@@ -1,8 +1,9 @@
 import Foundation
 
 public struct SelectionLauncherPresentationGate {
+    private static let minimumDragDistance: CGFloat = 3
     private let settleInterval: TimeInterval
-    private var interactionInProgress = false
+    private var mouseDownLocation: CGPoint?
     private var earliestPresentationTime: TimeInterval?
     private var presentedSelection: String?
 
@@ -10,22 +11,33 @@ public struct SelectionLauncherPresentationGate {
         self.settleInterval = settleInterval
     }
 
-    public mutating func interactionBegan() {
-        interactionInProgress = true
+    public mutating func interactionBegan(at location: CGPoint = CGPoint(x: 0, y: 0)) {
+        mouseDownLocation = location
         earliestPresentationTime = nil
-        presentedSelection = nil
     }
 
-    public mutating func interactionEnded(at uptime: TimeInterval) {
-        interactionInProgress = false
+    public mutating func interactionEnded(
+        at uptime: TimeInterval,
+        location: CGPoint? = nil,
+        clickCount: Int = 1
+    ) {
         earliestPresentationTime = uptime + settleInterval
+        guard let start = mouseDownLocation else { return }
+        mouseDownLocation = nil
+
+        // A click can dismiss the launcher without changing the source selection.
+        // Allow a deliberate drag or multi-click to select the same text again.
+        let end = location ?? start
+        if clickCount > 1 || hypot(end.x - start.x, end.y - start.y) >= Self.minimumDragDistance {
+            clearPresentedSelection()
+        }
     }
 
     public func canPresent(
         at uptime: TimeInterval,
         primaryMouseButtonPressed: Bool
     ) -> Bool {
-        guard !interactionInProgress, !primaryMouseButtonPressed else {
+        guard mouseDownLocation == nil, !primaryMouseButtonPressed else {
             return false
         }
         guard let earliestPresentationTime else {

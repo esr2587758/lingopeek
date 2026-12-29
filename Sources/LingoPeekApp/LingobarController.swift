@@ -340,14 +340,16 @@ final class LingobarController: NSObject, NSWindowDelegate {
         selectionPollTimer = timer
     }
 
-    private func handleSelectionEvent(_ event: NSEvent) {
+    func handleSelectionEvent(_ event: NSEvent) {
         switch event.type {
         case .leftMouseDown:
-            selectionPresentationGate.interactionBegan()
+            selectionPresentationGate.interactionBegan(at: event.locationInWindow)
             hideSelectionLauncher()
         case .leftMouseUp:
             selectionPresentationGate.interactionEnded(
-                at: ProcessInfo.processInfo.systemUptime
+                at: ProcessInfo.processInfo.systemUptime,
+                location: event.locationInWindow,
+                clickCount: event.clickCount
             )
         case .keyUp:
             pollSelectionForLauncher()
@@ -373,6 +375,7 @@ final class LingobarController: NSObject, NSWindowDelegate {
               AppSettings.showSelectionFloatButton,
               AppSettings.setupGateStatus.requiredAction == .useLingobar else {
             hideSelectionLauncher()
+            selectionPresentationGate.clearPresentedSelection()
             return
         }
         guard !isLingoPeekFrontmost else {
@@ -404,18 +407,15 @@ final class LingobarController: NSObject, NSWindowDelegate {
         }
         emptySelectionPollCount += 1
         if emptySelectionPollCount >= 2 {
-            hideSelectionLauncher(clearingPresentedSelection: false)
+            hideSelectionLauncher()
         }
     }
 
-    private func hideSelectionLauncher(clearingPresentedSelection: Bool = true) {
+    private func hideSelectionLauncher() {
         if viewModel.mode == .launcher {
             panel?.orderOut(nil)
         }
         emptySelectionPollCount = 0
-        if clearingPresentedSelection {
-            selectionPresentationGate.clearPresentedSelection()
-        }
     }
 
     private var isLingoPeekFrontmost: Bool {

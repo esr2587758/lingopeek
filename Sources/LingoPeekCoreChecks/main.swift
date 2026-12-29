@@ -2731,10 +2731,33 @@ func checkSelectionLauncherPresentationGate() throws {
         "returning to an app should not redisplay its already-presented selection"
     )
 
-    gate.interactionBegan()
+    let point = CGPoint(x: 25, y: 30)
+    gate.interactionBegan(at: point)
+    gate.interactionEnded(at: 4, location: CGPoint(x: 26, y: 31), clickCount: 1)
+    try check(
+        gate.canPresent(at: 5, primaryMouseButtonPressed: false) &&
+            !gate.shouldPresentSelection("persistent browser selection") &&
+            gate.shouldPresentSelection("different text"),
+        "a dismissal click with minor pointer movement should suppress only the unchanged selection"
+    )
+    gate.interactionBegan(at: point)
+    gate.interactionEnded(at: 6, location: point, clickCount: 1)
+    try check(
+        !gate.shouldPresentSelection("persistent browser selection"),
+        "clicking back into a source app should not revive a dismissed launcher"
+    )
+    gate.interactionBegan(at: point)
+    gate.interactionEnded(at: 7, location: CGPoint(x: 25, y: 10), clickCount: 1)
     try check(
         gate.shouldPresentSelection("persistent browser selection"),
-        "a new selection gesture should allow the same text to present again"
+        "dragging to reselect the same text should allow the launcher again"
+    )
+    gate.recordPresentedSelection("persistent browser selection")
+    gate.interactionBegan(at: point)
+    gate.interactionEnded(at: 8, location: point, clickCount: 2)
+    try check(
+        gate.shouldPresentSelection("persistent browser selection"),
+        "double-clicking a word should allow the same text to present again"
     )
 }
 
@@ -2872,7 +2895,7 @@ func checkIssue15CustomActionSourceGate() throws {
             selectionPollingSource.contains(".leftMouseDown") &&
             selectionPollingSource.contains(".leftMouseUp") &&
             selectionPollingSource.contains(".keyUp") &&
-            selectionPollingSource.contains("selectionPresentationGate.interactionBegan()") &&
+            selectionPollingSource.contains("selectionPresentationGate.interactionBegan(at: event.locationInWindow)") &&
             selectionPollingSource.contains("selectionPresentationGate.interactionEnded") &&
             selectionPollingSource.contains("NSEvent.pressedMouseButtons") &&
             controllerSource.contains("NSEvent.removeMonitor"),
@@ -2883,9 +2906,14 @@ func checkIssue15CustomActionSourceGate() throws {
             !selectionPollingSource.contains("stableSelectionPollCount"),
         "selection launcher should not delay presentation for repeated stable polls"
     )
+    let hideLauncherSource = try sourceRegion(
+        controllerSource,
+        from: "private func hideSelectionLauncher()",
+        to: "private var isLingoPeekFrontmost"
+    )
     try check(
-        selectionPollingSource.contains("hideSelectionLauncher()") &&
-            selectionPollingSource.contains("hideSelectionLauncher(clearingPresentedSelection: false)") &&
+        hideLauncherSource.contains("panel?.orderOut(nil)") &&
+            !hideLauncherSource.contains("clearPresentedSelection") &&
             selectionPollingSource.contains("emptySelectionPollCount >= 2") &&
             !selectionPollingSource.contains("panel?.isVisible == true, viewModel.mode != .launcher"),
         "selection polling should hide a stale launcher without forgetting an already-presented selection"

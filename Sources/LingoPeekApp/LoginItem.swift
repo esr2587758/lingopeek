@@ -13,7 +13,7 @@ struct LoginItemToggle: View {
         VStack(alignment: .leading, spacing: 7) {
             Toggle("登录时启动", isOn: Binding(
                 get: { status == .enabled || status == .requiresApproval },
-                set: change
+                set: { change($0) }
             ))
             .toggleStyle(.switch)
             .disabled(busy || AppSettings.usesIsolatedUITestData)

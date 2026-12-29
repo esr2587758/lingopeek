@@ -1870,7 +1870,9 @@ struct AISettingsSection: View {
         Grid(alignment: .leading, horizontalSpacing: 10, verticalSpacing: 10) {
             GridRow {
                 Text("服务商").fontWeight(.semibold)
-                Picker("服务商", selection: Binding(get: { state.profile.provider }, set: state.selectProvider)) {
+                // Explicit setters avoid a Swift optimizer crash when a main-actor
+                // method reference is converted to SwiftUI's generic Binding setter.
+                Picker("服务商", selection: Binding(get: { state.profile.provider }, set: { state.selectProvider($0) })) {
                     ForEach(LingobarAIProvider.allCases) { provider in
                         Text(provider.title).tag(provider)
                     }
@@ -1882,7 +1884,7 @@ struct AISettingsSection: View {
                 Text("接口地址").fontWeight(.semibold)
                 if state.profile.provider.showsBaseURLField {
                     HStack(spacing: 6) {
-                        TextField("https://…", text: Binding(get: { state.profile.address }, set: state.updateAddress))
+                        TextField("https://…", text: Binding(get: { state.profile.address }, set: { state.updateAddress($0) }))
                             .textFieldStyle(.roundedBorder)
                             .accessibilityIdentifier("service.address")
                         if !store.savedCustomProfiles.isEmpty {
@@ -1902,7 +1904,7 @@ struct AISettingsSection: View {
                 Text("模型").fontWeight(.semibold)
                 HStack(spacing: 6) {
                     TextField(state.profile.provider.defaultModel,
-                              text: Binding(get: { state.profile.model }, set: state.updateModel))
+                              text: Binding(get: { state.profile.model }, set: { state.updateModel($0) }))
                         .textFieldStyle(.roundedBorder)
                         .accessibilityIdentifier("service.model")
                     Menu("常用模型") {
@@ -1918,7 +1920,7 @@ struct AISettingsSection: View {
                 HStack(spacing: 8) {
                     HubTokenInputField(
                         placeholder: state.tokenFieldPlaceholder,
-                        text: Binding(get: { state.tokenDraft }, set: state.updateToken),
+                        text: Binding(get: { state.tokenDraft }, set: { state.updateToken($0) }),
                         revealToken: state.revealToken,
                         onSubmit: { Task { await state.save() } }
                     )

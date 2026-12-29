@@ -4,22 +4,44 @@ on:
   push:
     tags:
       - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Unpublished vX.Y.Z tag to build for Apple silicon on an Intel runner"
+        type: string
+        required: true
 
 permissions:
   contents: write
 
 concurrency:
-  group: release-app-${{ github.ref }}
+  group: release-app-refs/tags/${{ inputs.tag || github.ref_name }}
   cancel-in-progress: false
 
 jobs:
   release:
     name: Build Sparkle release
-    runs-on: macos-15
+    if: github.event_name == 'push' || github.ref == 'refs/heads/main'
+    runs-on: ${{ github.event_name == 'workflow_dispatch' && 'macos-15-intel' || 'macos-15' }}
+    env:
+      RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+      PACKAGE_ARCH: arm64
 
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
+
+      - name: Confirm the tag matches the source before a manual retry
+        if: github.event_name == 'workflow_dispatch'
+        run: |
+          set -euo pipefail
+          [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || exit 1
+          git fetch --no-tags origin "refs/tags/$RELEASE_TAG:refs/tags/$RELEASE_TAG"
+          TAG_SHA="$(git rev-parse "refs/tags/$RELEASE_TAG^{commit}")"
+          # Allow only build infrastructure changes after the original tag.
+          git diff --exit-code --stat "$TAG_SHA" HEAD -- . \
+            ':(exclude).github/workflows' ':(exclude)scripts/package_app.sh'
+          echo "RELEASE_SHA=$TAG_SHA" >> "$GITHUB_ENV"
 
       - name: Show toolchain
         run: |
@@ -90,7 +112,7 @@ jobs:
 
       - name: Package app
         env:
-          APP_VERSION: ${{ github.ref_name }}
+          APP_VERSION: ${{ env.RELEASE_TAG }}
           BUILD_NUMBER: ${{ github.run_number }}
           SPARKLE_PUBLIC_ED_KEY: ${{ secrets.SPARKLE_PUBLIC_ED_KEY }}
           SPARKLE_FEED_URL: https://github.com/${{ github.repository }}/releases/latest/download/appcast.xml
@@ -99,7 +121,7 @@ jobs:
 
       - name: Write release notes
         run: |
-          VERSION="${GITHUB_REF_NAME#v}"
+          VERSION="${RELEASE_TAG#v}"
           {
             echo "# LingoPeek ${VERSION}"
             echo
@@ -107,13 +129,13 @@ jobs:
               cat "docs/releases/${VERSION}.md"
               echo
             fi
-            echo "Build ${GITHUB_RUN_NUMBER} from ${GITHUB_SHA}."
+            echo "Build ${GITHUB_RUN_NUMBER} from ${RELEASE_SHA:-$GITHUB_SHA}."
           } > dist/release-notes.md
 
       - name: Generate Sparkle appcast
         env:
-          APP_VERSION: ${{ github.ref_name }}
-          DOWNLOAD_URL_PREFIX: https://github.com/${{ github.repository }}/releases/download/${{ github.ref_name }}
+          APP_VERSION: ${{ env.RELEASE_TAG }}
+          DOWNLOAD_URL_PREFIX: https://github.com/${{ github.repository }}/releases/download/${{ env.RELEASE_TAG }}
           PRODUCT_LINK: https://github.com/${{ github.repository }}
           RELEASE_NOTES_FILE: dist/release-notes.md
           SPARKLE_PRIVATE_ED_KEY: ${{ secrets.SPARKLE_PRIVATE_ED_KEY }}
@@ -124,12 +146,12 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          VERSION="${GITHUB_REF_NAME#v}"
-          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
-            gh release upload "$GITHUB_REF_NAME" dist/LingoPeek.zip dist/appcast.xml --clobber
-            gh release edit "$GITHUB_REF_NAME" --title "LingoPeek ${VERSION}" --notes-file dist/release-notes.md
+          VERSION="${RELEASE_TAG#v}"
+          if [[ "$GITHUB_EVENT_NAME" == "push" ]] && gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" dist/LingoPeek.zip dist/appcast.xml --clobber
+            gh release edit "$RELEASE_TAG" --title "LingoPeek ${VERSION}" --notes-file dist/release-notes.md
           else
-            gh release create "$GITHUB_REF_NAME" dist/LingoPeek.zip dist/appcast.xml \
+            gh release create "$RELEASE_TAG" dist/LingoPeek.zip dist/appcast.xml \
               --title "LingoPeek ${VERSION}" \
               --notes-file dist/release-notes.md \
               --verify-tag

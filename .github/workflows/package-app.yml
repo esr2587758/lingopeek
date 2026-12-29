@@ -18,7 +18,10 @@ concurrency:
 jobs:
   package:
     name: Build and package LingoPeek.app
-    runs-on: macos-15
+    # Keep the preflight independent of the ARM runner pool used by release tags.
+    runs-on: macos-15-intel
+    env:
+      PACKAGE_ARCH: arm64
 
     steps:
       - name: Check out repository

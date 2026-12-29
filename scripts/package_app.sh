@@ -59,6 +59,9 @@ find_sparkle_framework() {
 cd "$REPO_ROOT"
 
 swift_build=(swift build --scratch-path "$BUILD_DIR" -c "$CONFIGURATION")
+if [[ -n "${PACKAGE_ARCH:-}" ]]; then
+  swift_build+=(--arch "$PACKAGE_ARCH")
+fi
 echo "Building $PRODUCT_NAME ($CONFIGURATION)..."
 "${swift_build[@]}" --product "$PRODUCT_NAME"
 
@@ -74,6 +77,9 @@ mkdir -p "$DIST_DIR"
 rm -rf "$APP_BUNDLE" "$ZIP_PATH"
 mkdir -p "$MACOS_DIR" "$RESOURCES_DIR" "$FRAMEWORKS_DIR"
 
+if [[ -n "${PACKAGE_ARCH:-}" ]]; then
+  lipo -verify_arch "$PACKAGE_ARCH" "$EXECUTABLE_PATH"
+fi
 cp "$EXECUTABLE_PATH" "$MACOS_DIR/$APP_NAME"
 chmod 755 "$MACOS_DIR/$APP_NAME"
 

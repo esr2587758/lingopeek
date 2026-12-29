@@ -15,6 +15,8 @@ public extension GrammarResult {
             policyIncentivesFixture
         case engineeringRedesignFixtureID:
             engineeringRedesignFixture
+        case "update-reading":
+            updateReadingFixture
         case "mockup", "":
             mockupFixture
         default:
@@ -179,8 +181,7 @@ public extension GrammarResult {
                 GrammarTrunkItem(w: "that its incentives will benefit companies", role: .object)
             ],
             dropped: [
-                "Although ... was designed to reduce emissions（让步状语从句）",
-                "that the council approved in principle（修饰 proposal）",
+                "Although the proposal that the council approved in principle was designed to reduce emissions（Although 先承认方案旨在减排，再引出批评者的看法。）",
                 "that have already invested in cleaner technology（修饰 companies）"
             ],
             coreZh: "批评者认为，这些激励会让公司受益。"
@@ -427,7 +428,7 @@ public extension GrammarResult {
         trunk: GrammarTrunk(
             core: [
                 GrammarTrunkItem(w: "the engineers", role: .subject),
-                GrammarTrunkItem(w: "had redesigned", role: .predicate),
+                GrammarTrunkItem(w: "had already redesigned", role: .predicate),
                 GrammarTrunkItem(w: "the module", role: .object)
             ],
             dropped: [
@@ -547,5 +548,52 @@ public extension GrammarResult {
             note: "到……的时候，主语已经……",
             type: "句型"
         )
+    )
+}
+
+public extension GrammarResult {
+    static let updateReadingFixture = GrammarResult(
+        title: "语法解析",
+        sourceSentence: "The update we were counting on to fix the issue ended up making it worse.",
+        chineseMeaning: "原本指望这次更新能解决问题，结果反而更糟了。",
+        chunks: [
+            .init(id: "s", role: .subject, text: "The update", label: "主语", note: "先抓住 update，整句话在说这次更新。"),
+            .init(id: "a", role: .attr, text: "we were counting on to fix the issue", label: "定语从句", note: "修饰 update。还原为 We were counting on the update to fix the issue."),
+            .init(id: "v", role: .predicate, text: "ended up", label: "谓语", note: "引出事情的实际结果。"),
+            .init(id: "o", role: .object, text: "making it worse", label: "动名词短语", note: "it 指前面的 issue。make it worse 表示让问题更严重。")
+        ],
+        dependencies: [
+            .init(from: "s", to: "a", label: "后置修饰"),
+            .init(from: "v", to: "s", label: "主谓"),
+            .init(from: "v", to: "o", label: "结果")
+        ],
+        tree: .init(label: "主句", role: .predicate, text: "The update ended up making it worse.", children: [
+            .init(label: "主语", role: .subject, text: "The update", children: [
+                .init(label: "定语从句", role: .attr, text: "we were counting on to fix the issue")
+            ]),
+            .init(label: "谓语", role: .predicate, text: "ended up making it worse")
+        ]),
+        trunk: .init(
+            core: [.init(w: "The update", role: .subject), .init(w: "ended up", role: .predicate), .init(w: "making it worse", role: .object)],
+            dropped: ["we were counting on to fix the issue（定语从句）"],
+            coreZh: "这次更新结果让问题更糟了。"
+        ),
+        tenseVoice: [.init(scope: "主句", verb: "ended up", tense: "一般过去时", aspect: "一般体", voice: "主动", mood: "陈述",
+                           why: "回顾更新后发生的实际结果。", svo: .init(agent: "The update", action: "ended up", receiver: "making it worse"))],
+        wordOrder: .init(en: [
+            .init(id: 1, text: "The update", role: .subject, zhPos: 2, moved: true),
+            .init(id: 2, text: "we were counting on to fix the issue", role: .attr, zhPos: 1, moved: true),
+            .init(id: 3, text: "ended up", role: .predicate, zhPos: 3),
+            .init(id: 4, text: "making it worse", role: .object, zhPos: 4)
+        ], zhOrder: [2, 1, 3, 4], zhText: ["原本指望能解决问题的", "这次更新", "结果", "让问题更糟了"],
+                         note: "中文把对更新的期待放到「这次更新」前面。"),
+        pattern: .init(en: "… ended up doing …", zh: "说明事情最终发展成了什么样。"),
+        collocations: [
+            .init(phrase: "count on", pos: "动词短语", zh: "指望", note: "count on someone to do something 表示指望某人去做某事。", example: "I’m counting on you to help."),
+            .init(phrase: "end up", pos: "动词短语", zh: "结果却", note: "后面可接动词的 -ing 形式。", example: "We ended up walking home.")
+        ],
+        phrases: [.init(en: "make it worse", zh: "让情况更糟")],
+        grammarPoints: [.init(tag: "从句", title: "省略的关系代词", body: "update 后省略了 that，指的是 count on 的宾语。")],
+        defaultCollectionItem: .init(title: "… ended up doing …", note: "结果却做了……", type: "句型")
     )
 }

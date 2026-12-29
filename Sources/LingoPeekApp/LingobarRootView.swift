@@ -4,9 +4,12 @@ import LingobarUI
 import SwiftUI
 
 struct LingobarRootView: View {
+    static let recoveryHeight: CGFloat = 316
+    static let setupHeight: CGFloat = 360
     private static let mainWidth: CGFloat = 720
     private static let launcherWidth: CGFloat = 216
     private static let followUpPaneWidth: CGFloat = 420
+    private static let minimumFollowUpWidth: CGFloat = 280
     private static let followUpGap: CGFloat = 14
     private static let followUpMinimumHeight: CGFloat = 500
 
@@ -15,32 +18,33 @@ struct LingobarRootView: View {
     @FocusState private var followUpComposerHasFocus: Bool
     var onClose: () -> Void = {}
     var onOpenSettings: () -> Void = {}
+    var onOpenAISettings: () -> Void = {}
     var onOpenAccessibility: () -> Void = {}
     var onOpenCollection: (UUID) -> Void = { _ in }
     var onOpenCorpus: (UUID) -> Void = { _ in }
+    var onSelectionBodyHeight: ((CGFloat) -> Void)?
     private let actionButtonIconWidth: CGFloat = 17
     private let actionButtonContentWidth: CGFloat = 50
+    private let visibleActionSlots = 7
 
     var body: some View {
-        HStack(alignment: .top, spacing: viewModel.isFollowUpOpen ? Self.followUpGap : 0) {
-            mainContent
-                .frame(
-                    width: mainContentWidth,
-                    height: rootHeight,
-                    alignment: .top
-                )
-
-            if viewModel.isFollowUpOpen {
-                followUpPane
-                    .frame(width: Self.followUpPaneWidth, height: rootHeight)
-                    .transition(.move(edge: .trailing).combined(with: .opacity))
+        GeometryReader { container in
+            let height = min(rootHeight, container.size.height)
+            let remainingWidth = container.size.width - mainContentWidth - Self.followUpGap
+            let compact = viewModel.isFollowUpOpen && remainingWidth < Self.minimumFollowUpWidth
+            HStack(alignment: .top, spacing: Self.followUpGap) {
+                if !compact {
+                    mainContent.frame(width: mainContentWidth, height: height, alignment: .top)
+                }
+                if viewModel.isFollowUpOpen {
+                    followUpPane(compact: compact)
+                        .frame(width: compact ? container.size.width : min(Self.followUpPaneWidth, remainingWidth),
+                               height: height)
+                        .transition(.move(edge: .trailing).combined(with: .opacity))
+                }
             }
         }
-        .frame(
-            width: rootWidth,
-            height: rootHeight,
-            alignment: .topLeading
-        )
+        .frame(idealWidth: rootWidth, idealHeight: rootHeight, alignment: .topLeading)
         .onExitCommand(perform: onClose)
         .animation(.easeOut(duration: 0.18), value: viewModel.isFollowUpOpen)
         .environment(\.colorScheme, .dark)
@@ -73,10 +77,10 @@ struct LingobarRootView: View {
                     .frame(width: 34, height: 34)
                     .background(Color.lingoAccent.opacity(0.16), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
                 VStack(alignment: .leading, spacing: 3) {
-                    Text("完成 Lingobar 设置")
+                    Text("开始使用划词和改写")
                         .font(.system(size: 17, weight: .semibold))
                         .foregroundStyle(Color.lingoText)
-                    Text("需要 AI 设置和辅助功能权限后才能使用语言功能。")
+                    Text("完成这两项设置后，就可以在其他应用里查询英文。")
                         .font(.system(size: 12.5))
                         .foregroundStyle(Color.lingoMuted)
                 }
@@ -89,36 +93,37 @@ struct LingobarRootView: View {
             VStack(spacing: 10) {
                 setupRequirementRow(
                     title: "AI 设置",
-                    detail: "配置 API token、base URL 和 model",
+                    detail: "选择服务商并填写 API Key。翻译和改写时会发送原文。",
                     isComplete: viewModel.setupGateStatus.aiAccessConfigured
                 )
                 setupRequirementRow(
                     title: "辅助功能权限",
-                    detail: "允许 Lingobar 稳定读取选区",
+                    detail: "允许 LingoPeek 读取你选中的文字。",
                     isComplete: viewModel.setupGateStatus.accessibilityPermissionGranted
                 )
             }
 
             if !viewModel.setupGateStatus.accessibilityPermissionGranted,
                !AppSettings.accessibilityRuntimeIdentityNote.isEmpty {
-                Text(AppSettings.accessibilityRuntimeIdentityNote)
+                Text("已授权却读不到选区？在「系统设置」中移除旧条目，再添加当前的 LingoPeek。")
                     .font(.system(size: 11.5))
                     .foregroundStyle(Color.lingoAccentText)
+                    .help(AppSettings.accessibilityRuntimeIdentityNote)
                     .lineSpacing(3)
                     .padding(.horizontal, 2)
             }
 
             HStack(spacing: 8) {
-                footerButton("打开 AI 设置", systemName: "gearshape", prominent: true) {
+                footerButton("打开 AI 设置", systemName: "gearshape", prominent: !viewModel.setupGateStatus.aiAccessConfigured) {
                     onOpenSettings()
                 }
-                footerButton("打开辅助功能设置", systemName: "accessibility") {
+                footerButton("打开辅助功能设置", systemName: "accessibility", prominent: viewModel.setupGateStatus.aiAccessConfigured) {
                     onOpenAccessibility()
                 }
                 Spacer()
             }
 
-            Text("设置完成后，再次按快捷键进入正常工作流。")
+            Text("选中英文后按 \(AppSettings.selectionHotKey.displayString) 查看结果，按 \(AppSettings.inputHotKey.displayString) 打开输入框。")
                 .font(.system(size: 11.5))
                 .foregroundStyle(Color.lingoSubtle)
         }
@@ -265,10 +270,6 @@ struct LingobarRootView: View {
             .layoutPriority(1)
 
             HStack(spacing: 6) {
-                inputIconButton(systemName: "mic", highlighted: false, dimmed: false, help: "语音输入") {
-                    viewModel.status = "语音输入暂未启用"
-                }
-
                 Menu {
                     ForEach(viewModel.actions.filter(\.isResultProducing), id: \.id) { action in
                         Button {
@@ -299,12 +300,12 @@ struct LingobarRootView: View {
                 inputIconButton(
                     systemName: "arrow.right",
                     highlighted: true,
-                    dimmed: viewModel.inputText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                    dimmed: viewModel.isLoading || viewModel.inputText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
                     help: viewModel.action.title
                 ) {
                     viewModel.submitInput()
                 }
-                .disabled(viewModel.inputText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                .disabled(viewModel.isLoading || viewModel.inputText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
 
                 inputCloseButton {
                     onClose()
@@ -326,14 +327,17 @@ struct LingobarRootView: View {
     }
 
     private var inputPlaceholder: String {
-        "输入中文 / 英文 / 粗糙想法，按 ↩ 改写成自然英文"
+        if viewModel.action.builtInAction == .rewrite {
+            return "输入中文或英文，按 ↩ 改写成自然英文"
+        }
+        return "输入内容，按 ↩ 执行「\(viewModel.action.title)」"
     }
 
     private var inputResultPanel: some View {
         VStack(spacing: 0) {
             panelTitle(viewModel.action.title, shortcut: viewModel.shortcut(for: viewModel.action))
             panelBody(height: 244, scrolls: false)
-            if !viewModel.isLoading {
+            if viewModel.canUseResult {
                 resultFooter
             }
         }
@@ -361,18 +365,33 @@ struct LingobarRootView: View {
                     GrammarResultPanel(
                         result: grammarResult,
                         learningInsightsOverride: viewModel.visibleLearningInsights,
-                        onCollect: { fragment in
-                            collect(fragment)
-                        }
+                        readingControls: { AnyView(SentenceAudioButton(text: $0)) },
+                        onCollect: grammarCollectionAction
                     )
                 }
             }
-            resultFooter
+            if let issue = viewModel.resultIssue {
+                recoveryPanel(issue)
+                    .padding(.horizontal, 18)
+                    .padding(.bottom, 14)
+            } else if viewModel.isLoading {
+                Label("正在补全语法细节，完成后可收藏和追问。", systemImage: "clock")
+                    .font(.callout)
+                    .foregroundStyle(Color.lingoMuted)
+                    .padding(12)
+            } else if viewModel.canUseResult {
+                resultFooter
+            }
         }
         .background(surfaceBackground)
         .clipShape(surfaceShape)
         .overlay(surfaceBorder)
         .frame(maxWidth: .infinity)
+    }
+
+    private var grammarCollectionAction: ((LingobarCollectionFragment) -> Void)? {
+        guard viewModel.canUseResult else { return nil }
+        return { fragment in collect(fragment) }
     }
 
     private func genericResultPanel(showActionBar: Bool) -> some View {
@@ -381,9 +400,12 @@ struct LingobarRootView: View {
                 actionBar
             }
 
-            panelTitle(viewModel.result.title, shortcut: viewModel.shortcut(for: viewModel.action))
+            panelTitle(
+                viewModel.resultIssue == nil && !viewModel.action.isCustomPrompt ? viewModel.result.title : viewModel.action.title,
+                shortcut: viewModel.shortcut(for: viewModel.action)
+            )
             panelBody(height: viewModel.mode == .selection ? 300 : 124)
-            if !viewModel.isLoading {
+            if viewModel.canUseResult {
                 resultFooter
             }
         }
@@ -395,7 +417,7 @@ struct LingobarRootView: View {
 
     private var actionBar: some View {
         HStack(spacing: 6) {
-            ForEach(viewModel.actions, id: \.id) { action in
+            ForEach(viewModel.actions.prefix(visibleActionSlots), id: \.id) { action in
                 let available = viewModel.isAvailable(action)
                 let highlighted = viewModel.isActionHighlighted(action)
                 Button {
@@ -407,9 +429,11 @@ struct LingobarRootView: View {
                             .frame(width: actionButtonIconWidth)
                         Text(action.title)
                             .font(.system(size: 13, weight: .semibold))
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.9)
                     }
-                    .frame(width: actionButtonContentWidth, alignment: .center)
-                    .padding(.horizontal, 14)
+                    .frame(width: actionButtonContentWidth + (action.isCustomPrompt ? 18 : 0), alignment: .center)
+                    .padding(.horizontal, action.isCustomPrompt ? 2 : 11)
                     .padding(.vertical, 7)
                     .foregroundStyle(actionForeground(action, available: available))
                     .hoverChrome(
@@ -422,7 +446,11 @@ struct LingobarRootView: View {
                 }
                 .buttonStyle(.plain)
                 .disabled(!available)
-                .help(available ? action.title : "\(action.title)仅支持英文内容")
+                .help(actionHint(for: action, available: available))
+                .accessibilityIdentifier("result.action.\(action.id)")
+            }
+            if viewModel.actions.count > visibleActionSlots {
+                moreActionsMenu
             }
             Spacer(minLength: 8)
             if let collectedPhraseID = viewModel.recentCollectedPhraseID {
@@ -445,6 +473,41 @@ struct LingobarRootView: View {
                 .fill(Color.lingoHairline)
                 .frame(height: 1)
         }
+    }
+
+    private var moreActionsMenu: some View {
+        let more = viewModel.actions.dropFirst(visibleActionSlots)
+        let selected = more.first { $0.id == viewModel.action.id }
+        return Menu {
+            ForEach(more, id: \.id) { action in
+                Button {
+                    viewModel.perform(action)
+                } label: {
+                    Label(action.title, systemImage: viewModel.isActionHighlighted(action) ? "checkmark" : action.symbol)
+                }
+                .disabled(!viewModel.isAvailable(action))
+            }
+        } label: {
+            Text("更多")
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(selected == nil ? Color.lingoMuted : Color.lingoAccentText)
+        }
+        .menuStyle(.borderlessButton)
+        .fixedSize()
+        .padding(.horizontal, 8)
+        .frame(height: 30)
+        .background(selected == nil ? Color.lingoChip : Color.lingoAccentWeak, in: RoundedRectangle(cornerRadius: 9))
+        .help(selected.map { "当前动作 · \($0.title)" } ?? "更多语言动作")
+        .accessibilityIdentifier("result.moreActions")
+    }
+
+    private func actionHint(for action: LingobarActionDescriptor, available: Bool) -> String {
+        if action.builtInAction == .collect {
+            return available ? "保留这条完整历史记录" : "生成结果后可保留整条历史记录"
+        }
+        if available { return action.title }
+        if viewModel.selectedText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return "请先输入原文" }
+        return "\(action.title)仅支持英文内容"
     }
 
     private func collectionLink(_ open: @escaping () -> Void) -> some View {
@@ -472,15 +535,21 @@ struct LingobarRootView: View {
             footerIconTextButton("复制", systemName: "doc.on.doc") {
                 viewModel.copyResult()
             }
+            .help(viewModel.action.builtInAction == .rewrite ? "复制推荐的英文" : "复制主要结果")
             footerIconTextButton("收藏", systemName: "star") {
                 _ = viewModel.saveCurrentPhrase()
             }
+            .help(AppSettings.collectionTarget == .originalSelection ? "把原文加入收藏" : "把当前表达加入收藏")
             if let message = viewModel.saveFailureMessage {
                 Label(message, systemImage: "exclamationmark.circle")
                     .font(.system(size: 11))
                     .foregroundStyle(Color.lingoText)
             } else if viewModel.mode == .input, let collectedPhraseID = viewModel.recentCollectedPhraseID {
                 collectionLink { onOpenCollection(collectedPhraseID) }
+            } else if viewModel.mode == .input, viewModel.status == "已复制" {
+                Label("已复制", systemImage: "checkmark")
+                    .font(.callout)
+                    .foregroundStyle(Color.lingoAccentText)
             }
             Spacer(minLength: 12)
             followUpEntryButton()
@@ -547,9 +616,9 @@ struct LingobarRootView: View {
         .help(viewModel.isFollowUpOpen ? "收起追问" : "打开追问")
     }
 
-    private var followUpPane: some View {
+    private func followUpPane(compact: Bool) -> some View {
         VStack(spacing: 0) {
-            followUpHeader
+            followUpHeader(compact: compact)
             followUpThread
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             followUpComposer
@@ -559,8 +628,19 @@ struct LingobarRootView: View {
         .overlay(surfaceBorder)
     }
 
-    private var followUpHeader: some View {
+    private func followUpHeader(compact: Bool) -> some View {
         HStack(spacing: 9) {
+            if compact {
+                Button {
+                    viewModel.closeFollowUp()
+                } label: {
+                    Label("返回结果", systemImage: "chevron.left")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(Color.lingoAccentText)
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("followUp.back")
+            }
             HStack(spacing: 7) {
                 Image(systemName: "questionmark.bubble")
                     .font(.system(size: 12.5, weight: .semibold))
@@ -573,8 +653,10 @@ struct LingobarRootView: View {
 
             followUpContextChip
 
-            iconButton(systemName: "xmark", help: "收起追问", foreground: Color.lingoSubtle) {
-                viewModel.closeFollowUp()
+            if !compact {
+                iconButton(systemName: "xmark", help: "收起追问", foreground: Color.lingoSubtle) {
+                    viewModel.closeFollowUp()
+                }
             }
         }
         .padding(.leading, 16)
@@ -623,14 +705,22 @@ struct LingobarRootView: View {
             )
         }
         .buttonStyle(.plain)
+        .disabled(!viewModel.canUseFollowUp)
         .accessibilityLabel(viewModel.isFollowUpContextAnchored ? "取消锚定，开启自由会话" : "锚定当前原文和结果，开启新会话")
-        .help(viewModel.isFollowUpContextAnchored ? "取消锚定并开启自由会话" : "锚定当前原文和结果，开启新会话")
+        .help(viewModel.isFollowUpContextAnchored
+            ? "切换到自由提问。会清空当前对话，下一问不带原文和结果。"
+            : "切换为带原文和结果的追问。会清空当前对话。")
     }
 
     private var followUpThread: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
-                if viewModel.hasFollowUpExchange {
+                if !viewModel.canUseFollowUp {
+                    Text("当前结果还不能追问。生成完成后，可以继续发送你的问题。")
+                        .font(.callout)
+                        .foregroundStyle(Color.lingoMuted)
+                        .fixedSize(horizontal: false, vertical: true)
+                } else if viewModel.hasFollowUpExchange {
                     ForEach(viewModel.followUpThread) { exchange in
                         followUpExchange(exchange)
                     }
@@ -648,37 +738,44 @@ struct LingobarRootView: View {
     private var followUpEmptyState: some View {
         VStack(alignment: .leading, spacing: 13) {
             Text(viewModel.isFollowUpContextAnchored
-                ? "关于这次\(viewModel.action.title)结果，想继续问点什么？"
+                ? "关于这次\(viewModel.followUpContextKind)，想继续问点什么？"
                 : "你想问什么英语问题？")
                 .font(.system(size: 14))
                 .foregroundStyle(Color.lingoMuted)
                 .lineSpacing(3)
-            FlowLayout(items: viewModel.followUpSuggestions, spacing: 7) { suggestion in
-                Button {
-                    viewModel.submitFollowUp(suggestion)
-                } label: {
-                    HStack(spacing: 6) {
-                        Image(systemName: "sparkle.magnifyingglass")
-                            .font(.system(size: 12, weight: .semibold))
-                            .foregroundStyle(Color.lingoAccentText)
-                        Text(suggestion)
-                            .font(.system(size: 12.5))
-                            .lineLimit(2)
-                    }
-                    .padding(.horizontal, 11)
-                    .padding(.vertical, 7)
-                    .foregroundStyle(Color.lingoMuted)
-                    .hoverChrome(
-                        fill: Color.clear,
-                        hoverFill: Color.lingoChip,
-                        stroke: Color.lingoHairline,
-                        hoverStroke: Color.lingoHairlineStrong,
-                        cornerRadius: 9
-                    )
-                }
-                .buttonStyle(.plain)
-                .disabled(viewModel.isFollowUpLoading)
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 7) { followUpSuggestions }.fixedSize()
+                VStack(alignment: .leading, spacing: 7) { followUpSuggestions }
             }
+        }
+    }
+
+    private var followUpSuggestions: some View {
+        ForEach(viewModel.followUpSuggestions, id: \.self) { suggestion in
+            Button {
+                viewModel.submitFollowUp(suggestion)
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: "sparkle.magnifyingglass")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(Color.lingoAccentText)
+                    Text(suggestion)
+                        .font(.system(size: 12.5))
+                        .lineLimit(2)
+                }
+                .padding(.horizontal, 11)
+                .padding(.vertical, 7)
+                .foregroundStyle(Color.lingoMuted)
+                .hoverChrome(
+                    fill: Color.clear,
+                    hoverFill: Color.lingoChip,
+                    stroke: Color.lingoHairline,
+                    hoverStroke: Color.lingoHairlineStrong,
+                    cornerRadius: 9
+                )
+            }
+            .buttonStyle(.plain)
+            .disabled(viewModel.isFollowUpLoading)
         }
     }
 
@@ -749,7 +846,7 @@ struct LingobarRootView: View {
                     .background(Color.lingoChip, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                 }
 
-                if exchange.isSuccessful {
+                if exchange.isSuccessful && viewModel.canUseFollowUp {
                     HStack(spacing: 6) {
                         followUpMiniButton("复制", systemName: "doc.on.doc") {
                             viewModel.copyFollowUpAnswer(exchangeID: exchange.id)
@@ -757,6 +854,15 @@ struct LingobarRootView: View {
                         followUpMiniButton("收藏", systemName: "star") {
                             _ = viewModel.collectFollowUpAnswer(exchangeID: exchange.id)
                         }
+                    }
+                } else if !exchange.isLoading, exchange.id == viewModel.followUpThread.last?.id {
+                    HStack(spacing: 6) {
+                        if viewModel.followUpDraft.isEmpty || viewModel.followUpDraft == exchange.question {
+                            followUpMiniButton("重试", systemName: "arrow.clockwise") {
+                                viewModel.submitFollowUp(exchange.question)
+                            }
+                        }
+                        followUpMiniButton("AI 设置", systemName: "gearshape", action: onOpenAISettings)
                     }
                 }
             }
@@ -783,12 +889,6 @@ struct LingobarRootView: View {
 
     private var followUpInput: some View {
         HStack(alignment: .bottom, spacing: 8) {
-            Image(systemName: "mic")
-                .font(.system(size: 14, weight: .semibold))
-                .foregroundStyle(Color.lingoSubtle)
-                .frame(width: 32, height: 32)
-                .help("语音输入（MVP 暂未开放）")
-
             TextField(followUpComposerPlaceholder, text: $viewModel.followUpDraft, axis: .vertical)
                 .textFieldStyle(.plain)
                 .font(.system(size: 13.5))
@@ -884,6 +984,8 @@ struct LingobarRootView: View {
             Text(title)
                 .font(.system(size: 12, weight: .semibold))
                 .foregroundStyle(Color.lingoMuted)
+                .lineLimit(1)
+                .help(title)
             Spacer()
             Text(shortcut)
                 .font(.system(size: 11, weight: .semibold))
@@ -897,22 +999,31 @@ struct LingobarRootView: View {
 
     private func panelBody(height: CGFloat, scrolls: Bool = true) -> some View {
         Group {
-            if scrolls {
+            if let issue = viewModel.resultIssue {
+                recoveryPanel(issue)
+                    .padding(.horizontal, 18)
+                    .padding(.bottom, 8)
+                    .frame(maxHeight: .infinity)
+            } else if scrolls {
                 ScrollView {
                     panelBodyContent
+                        .onGeometryChange(for: CGFloat.self, of: { $0.size.height }) { height in
+                            onSelectionBodyHeight?(height)
+                        }
                 }
             } else {
-                panelBodyContent
-                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-                    .clipped()
+                ViewThatFits(in: .vertical) {
+                    panelBodyContent.fixedSize(horizontal: false, vertical: true)
+                    ScrollView { panelBodyContent }
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
             }
         }
-        .frame(minHeight: 176)
-        .frame(height: height)
+        .frame(minHeight: 130, idealHeight: height, maxHeight: viewModel.usesCompactRecoveryPanel ? .infinity : height)
     }
 
     private var panelBodyContent: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        VStack(alignment: .leading, spacing: viewModel.action.builtInAction == .nuance ? 6 : 12) {
             if viewModel.isLoading {
                 loadingBody
             } else {
@@ -929,9 +1040,75 @@ struct LingobarRootView: View {
         .textSelection(.enabled)
     }
 
+    private func recoveryPanel(_ issue: ResultIssue) -> some View {
+        let recipient = AppSettings.aiConfiguration.normalizedBaseURL?.host
+        let stopped = issue == .serviceChanged && !AppSettings.aiConfiguration.isUsable
+        return HStack(alignment: .top, spacing: 12) {
+            Image(systemName: issue.isStale ? "arrow.triangle.2.circlepath" : "exclamationmark.circle")
+                .font(.system(size: 18, weight: .medium))
+                .foregroundStyle(Color.lingoAccentText)
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 9) {
+                Text(stopped ? "AI 已停用" : (viewModel.grammarResult == nil ? issue.title : "语法细节未能补全"))
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundStyle(Color.lingoText)
+                    .accessibilityAddTraits(.isHeader)
+                Text(stopped ? "已停止发送。你的原文仍在这里，可以在设置中重新连接。"
+                     : (issue == .serviceChanged ? "重新生成时，会把当前原文发给 \(recipient ?? "所选服务")。" : issue.message))
+                    .font(.system(size: 13))
+                    .lineSpacing(3)
+                    .foregroundStyle(Color.lingoMuted)
+                    .fixedSize(horizontal: false, vertical: true)
+                HStack(spacing: 10) {
+                    switch issue {
+                    case .unavailable:
+                        Button("改用翻译") { viewModel.perform(.translate) }
+                            .buttonStyle(.borderedProminent)
+                    case let .failure(_, needsSettings):
+                        if needsSettings {
+                            aiSettingsButton
+                            retryButton("重试")
+                        } else {
+                            retryButton("重试")
+                            aiSettingsButton
+                        }
+                    case .serviceChanged:
+                        if !stopped { retryButton("重新生成") }
+                        aiSettingsButton
+                    case .cancelled, .edited:
+                        retryButton("重新生成")
+                    }
+                }
+                .controlSize(.large)
+                .padding(.top, 3)
+            }
+        }
+        .padding(16)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.lingoChip, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .accessibilityIdentifier("result.recovery")
+    }
+
+    private func retryButton(_ title: String) -> some View {
+        Button {
+            viewModel.regenerateCurrentAction()
+        } label: {
+            Label(title, systemImage: "arrow.clockwise")
+        }
+        .buttonStyle(.borderedProminent)
+        .disabled(!viewModel.isAvailable(viewModel.action) || viewModel.isLoading)
+        .accessibilityIdentifier("result.retry")
+    }
+
+    private var aiSettingsButton: some View {
+        Button("打开 AI 设置", action: onOpenAISettings)
+            .buttonStyle(.bordered)
+            .accessibilityIdentifier("result.aiSettings")
+    }
+
     @ViewBuilder
     private var repeatHint: some View {
-        if !viewModel.isResultStale, let hint = viewModel.learningRepeatHint {
+        if viewModel.canUseResult, let hint = viewModel.learningRepeatHint {
             CorpusRepeatHintView(hint: hint, onOpenCorpus: onOpenCorpus)
         }
     }
@@ -971,14 +1148,10 @@ struct LingobarRootView: View {
     }
 
     private var baseRootHeight: CGFloat {
-        switch viewModel.mode {
+        if viewModel.usesCompactRecoveryPanel { return Self.recoveryHeight }
+        return switch viewModel.mode {
         case .setup:
-            if !viewModel.setupGateStatus.accessibilityPermissionGranted,
-               !AppSettings.accessibilityRuntimeIdentityNote.isEmpty {
-                430
-            } else {
-                360
-            }
+            Self.setupHeight
         case .launcher:
             46
         case .selection:
@@ -1001,20 +1174,15 @@ struct LingobarRootView: View {
     }
 
     private var selectionDocumentLabel: String {
-        "选区"
+        switch viewModel.selectionSource {
+        case "手动输入": "文本"
+        case "入门例句": "示例"
+        default: "选区"
+        }
     }
 
     private var translationVariantRows: [LingobarRow] {
-        let preferredLabels = ["通用", "书面", "意译"]
-        let preferredRows = preferredLabels.compactMap { label in
-            viewModel.result.rows.first { $0.label == label }
-        }
-        if !preferredRows.isEmpty {
-            return preferredRows
-        }
-        return viewModel.result.rows.filter { row in
-            !["原文", "重点", "语感", "说明", "备注"].contains(row.label)
-        }
+        viewModel.presentation.rows
     }
 
     private var translationNoteRows: [LingobarRow] {
@@ -1048,69 +1216,47 @@ struct LingobarRootView: View {
     private var resultBody: some View {
         switch viewModel.action.builtInAction {
         case .translate:
+            let expressions = viewModel.readingExpressions
             VStack(spacing: 0) {
+                ForEach(Array(translationVariantRows.enumerated()), id: \.offset) { index, row in
+                    // Older snapshots sometimes store the same meaning as a separate gloss.
+                    if index == 0 || row.label != "释义" || expressions.isEmpty {
+                        translationVariant(row, textSize: index == 0 ? 17 : 15)
+                    }
+                    if index == 0 {
+                        expressionRows(expressions)
+                    }
+                }
                 if viewModel.isSingleWordTranslation,
-                   let meanings = viewModel.result.rows.first(where: { $0.label == "释义" }) {
-                    translationVariant(meanings, textSize: 17)
-                    if let partsOfSpeech = viewModel.result.rows.first(where: { $0.label == "词性" }) {
-                        resultRow(partsOfSpeech)
-                    }
-                } else if translationVariantRows.isEmpty {
-                    collectableBlock(
-                        LingobarCollectionFragment(
-                            title: viewModel.result.summary,
-                            note: viewModel.result.title,
-                            type: "文本",
-                            rows: [LingobarRow("翻译", viewModel.result.summary)]
-                        )
-                    ) {
-                        selectableText(
-                            viewModel.result.summary,
-                            size: 16,
-                            color: .lingoTextColor,
-                            lineSpacing: 4
-                        )
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .padding(.vertical, 8)
-                    }
-                } else {
-                    ForEach(translationVariantRows, id: \.label) { row in
-                        translationVariant(row)
-                    }
+                   let partsOfSpeech = viewModel.result.rows.first(where: { $0.label == "词性" }),
+                   !translationVariantRows.contains(partsOfSpeech) {
+                    resultRow(partsOfSpeech)
                 }
             }
             if !translationNoteRows.isEmpty {
                 VStack(spacing: 0) {
-                    ForEach(translationNoteRows, id: \.label) { row in
+                    ForEach(Array(translationNoteRows.enumerated()), id: \.offset) { _, row in
                         resultRow(row)
                     }
                 }
             }
+        case .nuance:
+            selectableText(viewModel.primaryResultText, size: 17, weight: .semibold, color: .lingoTextColor, lineSpacing: 3)
+            expressionRows(viewModel.readingExpressions)
+            VStack(spacing: 0) {
+                ForEach(Array(viewModel.presentation.rows.enumerated()), id: \.offset) { _, row in
+                    resultRow(row)
+                }
+            }
         case .grammar:
-            if viewModel.result.title == "出错" {
-                selectableText(
-                    viewModel.result.summary,
-                    size: 15,
-                    color: .lingoTextColor,
-                    lineSpacing: 3
-                )
-                .padding(.vertical, 8)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                VStack(spacing: 0) {
-                    ForEach(viewModel.result.rows, id: \.label) { row in
-                        resultRow(row)
-                    }
+            VStack(spacing: 0) {
+                ForEach(viewModel.result.rows, id: \.label) { row in
+                    grammarBlock(row)
                 }
-            } else {
-                VStack(spacing: 0) {
-                    ForEach(viewModel.result.rows, id: \.label) { row in
-                        grammarBlock(row)
-                    }
-                }
-                if !viewModel.result.defaultCollectionTitle.isEmpty {
-                    keyCard(title: viewModel.result.defaultCollectionTitle, detail: "可复用句型")
-                        .background(Color.lingoAccent.opacity(0.09), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                }
+            }
+            if !viewModel.result.defaultCollectionTitle.isEmpty {
+                keyCard(title: viewModel.result.defaultCollectionTitle, detail: "可复用句型")
+                    .background(Color.lingoAccent.opacity(0.09), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
             }
         case .rewrite:
             collectableBlock(
@@ -1124,24 +1270,19 @@ struct LingobarRootView: View {
                 rewritePrimaryCard
             }
             VStack(spacing: 0) {
-                ForEach(rewriteVariantRows, id: \.label) { row in
+                ForEach(Array(rewriteVariantRows.enumerated()), id: \.offset) { _, row in
                     rewriteVariant(row)
                 }
             }
         case .examples:
-            Text(viewModel.result.sideTitle)
-                .font(.system(size: 11.5, weight: .medium))
-                .foregroundStyle(Color.lingoSubtle)
             VStack(spacing: 0) {
-                if !viewModel.result.summary.isEmpty {
-                    exampleItem(index: 1, text: viewModel.result.summary)
-                }
-                ForEach(Array(viewModel.result.rows.enumerated()), id: \.element.label) { index, row in
-                    exampleItem(index: index + 2, text: row.value)
+                ForEach(Array(viewModel.presentation.rows.enumerated()), id: \.offset) { index, row in
+                    exampleItem(index: index + 1, row: row)
                 }
             }
         case .pronounce:
-            let pronounceTitle = viewModel.result.defaultCollectionTitle.isEmpty ? firstChip : viewModel.result.defaultCollectionTitle
+            let pronounceTitle = viewModel.pronunciationText.isEmpty ? firstChip : viewModel.pronunciationText
+            pronunciationControls
             collectableBlock(
                 LingobarCollectionFragment(
                     title: pronounceTitle,
@@ -1150,29 +1291,22 @@ struct LingobarRootView: View {
                     rows: [LingobarRow("发音", viewModel.result.summary)]
                 )
             ) {
-                HStack(spacing: 14) {
-                    Image(systemName: "play.fill")
-                        .font(.system(size: 19, weight: .semibold))
-                        .foregroundStyle(.white)
-                        .frame(width: 46, height: 46)
-                        .background(Color.lingoAccent, in: Circle())
-                    VStack(alignment: .leading, spacing: 4) {
-                        selectableText(
-                            pronounceTitle,
-                            size: 19,
-                            weight: .semibold,
-                            color: .lingoTextColor
-                        )
-                        selectableText(
-                            viewModel.result.summary,
-                            size: 14,
-                            color: .lingoAccentTextColor
-                        )
-                    }
+                VStack(alignment: .leading, spacing: 6) {
+                    selectableText(
+                        pronounceTitle,
+                        size: 19,
+                        weight: .semibold,
+                        color: .lingoTextColor
+                    )
+                    selectableText(
+                        viewModel.result.summary,
+                        size: 14,
+                        color: .lingoAccentTextColor
+                    )
                 }
             }
             VStack(spacing: 0) {
-                ForEach(viewModel.result.rows, id: \.label) { row in
+                ForEach(Array(viewModel.result.rows.enumerated()), id: \.offset) { _, row in
                     resultRow(row)
                 }
             }
@@ -1196,6 +1330,123 @@ struct LingobarRootView: View {
                 }
             }
         }
+    }
+
+    @ViewBuilder
+    private var pronunciationControls: some View {
+        if viewModel.canPronounce {
+            HStack(spacing: 10) {
+                playbackButton(.normal, title: "朗读原文", systemImage: "speaker.wave.2.fill")
+                playbackButton(.slow, title: "慢速朗读", systemImage: "tortoise.fill")
+                Text("系统英语语音")
+                    .font(.system(size: 12))
+                    .foregroundStyle(Color.lingoMuted)
+            }
+            if let message = viewModel.pronunciationError {
+                Label(message, systemImage: "exclamationmark.circle")
+                    .font(.callout)
+                    .foregroundStyle(Color.lingoMuted)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityIdentifier("pronunciation.unavailable")
+            }
+        } else {
+            Label("请选择英文单词或句子进行朗读。", systemImage: "speaker.slash")
+                .font(.callout)
+                .foregroundStyle(Color.lingoMuted)
+        }
+    }
+
+    private func playbackButton(_ speed: PronunciationSpeed, title: String, systemImage: String) -> some View {
+        let playing = viewModel.playingPronunciation == speed
+        return Button {
+            viewModel.togglePronunciation(speed)
+        } label: {
+            Label(playing ? "停止朗读" : title, systemImage: playing ? "stop.fill" : systemImage)
+                .font(.system(size: 13, weight: .semibold))
+                .frame(width: 102, height: 32)
+                .foregroundStyle(Color.lingoAccentText)
+                .hoverChrome(
+                    fill: playing ? Color.lingoAccent.opacity(0.25) : Color.lingoAccentWeak,
+                    hoverFill: Color.lingoAccent.opacity(0.3),
+                    stroke: Color.lingoAccent.opacity(0.4),
+                    hoverStroke: Color.lingoAccent,
+                    cornerRadius: 8
+                )
+        }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier(speed == .normal ? "pronunciation.normal" : "pronunciation.slow")
+    }
+
+    @ViewBuilder
+    private func expressionRows(_ expressions: [ReadingExpression]) -> some View {
+        if !expressions.isEmpty {
+            VStack(spacing: 8) {
+                ForEach(expressions) { expression in
+                    HStack(spacing: 12) {
+                        VStack(alignment: .leading, spacing: 4) {
+                            HStack(alignment: .firstTextBaseline, spacing: 9) {
+                                Text(expression.title)
+                                    .font(.system(size: 15, weight: .semibold))
+                                    .foregroundStyle(Color.lingoAccentText)
+                                Text(expression.meaning)
+                                    .font(.system(size: 14))
+                                    .foregroundStyle(Color.lingoText)
+                            }
+                            .fixedSize(horizontal: false, vertical: true)
+                            .textSelection(.enabled)
+                            if CorpusExpression.key(for: expression.wording) != expression.id {
+                                Text("原句中  \(expression.wording)")
+                                    .font(.system(size: 12))
+                                    .foregroundStyle(Color.lingoMuted)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                    .textSelection(.enabled)
+                            }
+                        }
+                        Spacer(minLength: 0)
+                        if PronunciationPlayer.canRead(expression.wording) {
+                            expressionAudio(expression, .normal)
+                            expressionAudio(expression, .slow)
+                        }
+                        let saved = viewModel.savedReadingID(expression)
+                        Button {
+                            if let saved {
+                                onOpenCollection(saved)
+                            } else {
+                                viewModel.collectReadingExpression(expression)
+                            }
+                        } label: {
+                            Label(saved == nil ? "收藏" : "已收藏", systemImage: saved == nil ? "star" : "star.fill")
+                        }
+                        .help(saved == nil ? "收藏 \(expression.title) 和原句" : "在收藏中查看 \(expression.title)")
+                        .accessibilityLabel(saved == nil ? "收藏 \(expression.title)" : "在收藏中查看 \(expression.title)")
+                        .accessibilityIdentifier("expression.collect.\(expression.id)")
+                    }
+                    .font(.system(size: 12, weight: .medium))
+                    .buttonStyle(.plain)
+                    .foregroundStyle(Color.lingoAccentText)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 8)
+                    .background(Color.lingoAccent.opacity(0.09), in: RoundedRectangle(cornerRadius: 9))
+                }
+                if viewModel.speakingExpression != nil, let error = viewModel.pronunciationError {
+                    Text(error).font(.callout).foregroundStyle(Color.lingoMuted)
+                }
+            }
+            .padding(.vertical, 3)
+        }
+    }
+
+    private func expressionAudio(_ expression: ReadingExpression, _ speed: PronunciationSpeed) -> some View {
+        let playing = viewModel.speakingExpression == expression.id && viewModel.playingPronunciation == speed
+        let label = playing ? "停止" : speed == .slow ? "慢速" : "朗读"
+        return Button {
+            viewModel.speakExpression(expression, speed: speed)
+        } label: {
+            Label(label, systemImage: playing ? "stop.fill" : speed == .slow ? "tortoise.fill" : "speaker.wave.2.fill")
+        }
+        .help("\(label) \(expression.wording)")
+        .accessibilityLabel("\(label) \(expression.wording)")
+        .accessibilityIdentifier("expression.\(speed == .slow ? "slow" : "normal").\(expression.id)")
     }
 
     private func resultRow(_ row: LingobarRow) -> some View {
@@ -1413,13 +1664,21 @@ struct LingobarRootView: View {
                     .font(.system(size: 11, weight: .semibold))
                     .foregroundStyle(Color.lingoAccentText)
                     .frame(width: 52, alignment: .leading)
-                selectableText(
-                    row.value,
-                    size: 13.5,
-                    color: .lingoMutedColor,
-                    lineSpacing: 2
-                )
-                .frame(maxWidth: .infinity, alignment: .leading)
+                VStack(alignment: .leading, spacing: 4) {
+                    if let match = viewModel.familiarRewrite, match.row == row {
+                        Label("用过的表达 · \(match.expression)", systemImage: "star.fill")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(Color.lingoAccentText)
+                            .accessibilityIdentifier("rewrite.familiarExpression")
+                    }
+                    selectableText(
+                        row.value,
+                        size: 13.5,
+                        color: .lingoMutedColor,
+                        lineSpacing: 2
+                    )
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
             }
         }
         .padding(.vertical, 8)
@@ -1455,66 +1714,33 @@ struct LingobarRootView: View {
         )
     }
 
-    private var rewritePrimaryText: String {
-        if let primaryRow = rewritePrimaryRow {
-            return primaryRow.value
-        }
-        if rewriteSummaryLooksLikeMetaText, let firstRow = viewModel.result.rows.first {
-            return firstRow.value
-        }
-        return viewModel.result.summary
-    }
+    private var rewritePrimaryText: String { viewModel.primaryResultText }
 
-    private var rewriteVariantRows: [LingobarRow] {
-        let primary = rewritePrimaryRow ?? (rewriteSummaryLooksLikeMetaText ? viewModel.result.rows.first : nil)
-        return viewModel.result.rows.filter { row in
-            guard let primary else {
-                return row.value != viewModel.result.summary
-            }
-            return row.label != primary.label && row.value != primary.value
-        }
-    }
-
-    private var rewritePrimaryRow: LingobarRow? {
-        viewModel.result.rows.first { row in
-            isRewritePrimaryLabel(row.label)
-        }
-    }
-
-    private var rewriteSummaryLooksLikeMetaText: Bool {
-        containsCJKCharacters(viewModel.result.summary) && !viewModel.result.rows.isEmpty
-    }
-
-    private func isRewritePrimaryLabel(_ label: String) -> Bool {
-        let normalizedLabel = label.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return normalizedLabel.contains("主要") ||
-            normalizedLabel.contains("主改写") ||
-            normalizedLabel.contains("主版本") ||
-            normalizedLabel.contains("primary") ||
-            normalizedLabel.contains("main") ||
-            normalizedLabel.contains("natural")
-    }
-
-    private func containsCJKCharacters(_ text: String) -> Bool {
-        text.range(of: "\\p{Han}", options: .regularExpression) != nil
-    }
+    private var rewriteVariantRows: [LingobarRow] { viewModel.orderedRewriteVariants }
 
     private func translationVariant(_ row: LingobarRow, textSize: CGFloat = 15) -> some View {
-        collectableBlock(
+        let focus = row.label == "释义" ? viewModel.translationFocus : nil
+        return collectableBlock(
             LingobarCollectionFragment(
-                title: row.value,
-                note: row.label,
-                type: "文本",
+                title: focus?.title ?? row.value,
+                note: focus == nil ? row.label : row.value,
+                type: focus?.type ?? "文本",
                 rows: [row]
             )
         ) {
             HStack(alignment: .top, spacing: 10) {
-                Text(row.label)
+                Text(focus == nil ? row.label : "本句用法")
                     .font(.system(size: 11, weight: .semibold))
                     .foregroundStyle(Color.lingoAccentText)
                     .padding(.horizontal, 7)
                     .padding(.vertical, 2)
                     .background(Color.lingoAccent.opacity(0.12), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                if let focus {
+                    Text(focus.title)
+                        .font(.system(size: textSize, weight: .semibold))
+                        .foregroundStyle(Color.lingoAccentText)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
                 selectableText(
                     row.value,
                     size: textSize,
@@ -1533,8 +1759,9 @@ struct LingobarRootView: View {
         }
     }
 
-    private func exampleItem(index: Int, text: String) -> some View {
-        collectableBlock(
+    private func exampleItem(index: Int, row: LingobarRow) -> some View {
+        let text = row.value
+        return collectableBlock(
             LingobarCollectionFragment(
                 title: text,
                 note: "例句 \(index)",
@@ -1548,12 +1775,14 @@ struct LingobarRootView: View {
                     .foregroundStyle(Color.lingoSubtle)
                     .frame(width: 18, height: 18)
                     .background(Color.lingoChip, in: Circle())
-                selectableText(
-                    text,
-                    size: 14,
-                    color: .lingoTextColor,
-                    lineSpacing: 2
-                )
+                VStack(alignment: .leading, spacing: 5) {
+                    if !row.label.isEmpty, !row.label.hasPrefix("例句"), row.label != "结果" {
+                        Text(row.label)
+                            .font(.caption)
+                            .foregroundStyle(Color.lingoAccentText)
+                    }
+                    selectableText(text, size: 14, color: .lingoTextColor, lineSpacing: 2)
+                }
             }
         }
         .padding(.vertical, 8)

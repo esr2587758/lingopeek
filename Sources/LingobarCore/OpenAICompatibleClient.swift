@@ -12,21 +12,41 @@ public enum OpenAICompatibleError: LocalizedError, Equatable, Sendable {
             "AI provider configuration is incomplete."
         case .invalidResponse:
             "AI provider returned an invalid response."
-        case .server(let statusCode, let message):
-            "AI provider request failed with HTTP \(statusCode): \(message)"
+        case .server(let statusCode, _):
+            "AI provider request failed with HTTP \(statusCode)."
         case .emptyCompletion:
             "AI provider returned an empty completion."
         }
     }
 }
 
+/// A redirect must never silently move a learner's text or credentials to a second endpoint.
+final class AIRequestDelegate: NSObject, URLSessionTaskDelegate {
+    static let shared = AIRequestDelegate()
+
+    func urlSession(
+        _ session: URLSession, task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest,
+        completionHandler: @escaping @Sendable (URLRequest?) -> Void
+    ) {
+        completionHandler(nil)
+    }
+}
+
 public struct OpenAICompatibleClient: Sendable {
+    static let session: URLSession = {
+        let config = URLSessionConfiguration.ephemeral
+        config.httpShouldSetCookies = false
+        config.urlCredentialStorage = nil
+        config.urlCache = nil
+        return URLSession(configuration: config)
+    }()
     public var configuration: AIProviderConfiguration
     public var urlSession: URLSession
 
-    public init(configuration: AIProviderConfiguration, urlSession: URLSession = .shared) {
+    public init(configuration: AIProviderConfiguration, urlSession: URLSession? = nil) {
         self.configuration = configuration
-        self.urlSession = urlSession
+        self.urlSession = urlSession ?? Self.session
     }
 
     public func complete(system: String, user: String, maxTokens: Int = 4096) async throws -> String {
@@ -36,32 +56,24 @@ public struct OpenAICompatibleClient: Sendable {
             user: user,
             maxTokens: maxTokens
         )
-        let (data, response) = try await urlSession.data(for: request)
-        guard let http = response as? HTTPURLResponse else {
-            throw OpenAICompatibleError.invalidResponse
-        }
-        guard (200..<300).contains(http.statusCode) else {
-            let message = String(data: data, encoding: .utf8) ?? "No response body"
-            throw OpenAICompatibleError.server(statusCode: http.statusCode, message: message)
-        }
-
-        let decoded = try JSONDecoder().decode(OpenAIChatResponse.self, from: data)
-        guard let content = decoded.choices.first?.message.content,
-              !content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-            throw OpenAICompatibleError.emptyCompletion
-        }
-        return content
+        return try await send(request)
     }
 
     public func testConnection() async throws -> String {
         let request = try OpenAICompatibleRequestFactory.connectivityTestRequest(configuration: configuration)
-        let (data, response) = try await urlSession.data(for: request)
+        return try await send(request)
+    }
+
+    private func send(_ request: URLRequest) async throws -> String {
+        try Task.checkCancellation()
+        let (data, response) = try await urlSession.data(for: request, delegate: AIRequestDelegate.shared)
+        try Task.checkCancellation()
         guard let http = response as? HTTPURLResponse else {
             throw OpenAICompatibleError.invalidResponse
         }
         guard (200..<300).contains(http.statusCode) else {
-            let message = String(data: data, encoding: .utf8) ?? "No response body"
-            throw OpenAICompatibleError.server(statusCode: http.statusCode, message: message)
+            // Some gateways echo request content. Do not copy response bodies into errors or logs.
+            throw OpenAICompatibleError.server(statusCode: http.statusCode, message: "")
         }
 
         let decoded = try JSONDecoder().decode(OpenAIChatResponse.self, from: data)
@@ -80,59 +92,39 @@ public enum OpenAICompatibleRequestFactory {
         user: String,
         maxTokens: Int = 4096
     ) throws -> URLRequest {
-        guard configuration.isUsable,
-              let baseURL = configuration.normalizedBaseURL else {
+        try build(configuration: configuration, system: system, user: user, maxTokens: maxTokens, isTest: false)
+    }
+
+    public static func connectivityTestRequest(
+        configuration: AIProviderConfiguration
+    ) throws -> URLRequest {
+        try build(configuration: configuration, system: "Reply with exactly: pong", user: "ping", maxTokens: 8, isTest: true)
+    }
+
+    private static func build(
+        configuration: AIProviderConfiguration, system: String, user: String, maxTokens: Int, isTest: Bool
+    ) throws -> URLRequest {
+        guard configuration.isUsable, let baseURL = configuration.normalizedBaseURL else {
             throw OpenAICompatibleError.unusableConfiguration
         }
-
-        let endpoint = baseURL.appending(path: "chat/completions")
-        var request = URLRequest(url: endpoint)
+        let isAnthropic = baseURL.host == "api.anthropic.com"
+        var request = URLRequest(url: baseURL.appending(path: "chat/completions"))
         request.httpMethod = "POST"
-        request.timeoutInterval = 120
+        request.timeoutInterval = isTest ? 30 : 120
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.setValue("Bearer \(configuration.normalizedAPIToken)", forHTTPHeaderField: "Authorization")
-
+        if !configuration.normalizedAPIToken.isEmpty {
+            request.setValue("Bearer \(configuration.normalizedAPIToken)", forHTTPHeaderField: "Authorization")
+        }
         let body = OpenAIChatRequest(
             model: configuration.normalizedModel,
             messages: [
                 OpenAIMessage(role: "system", content: system),
                 OpenAIMessage(role: "user", content: user)
             ],
-            temperature: 0,
+            temperature: isAnthropic ? nil : 0,
             maxTokens: maxTokens,
-            responseFormat: OpenAIResponseFormat(type: "json_object"),
+            responseFormat: isTest || isAnthropic ? nil : OpenAIResponseFormat(type: "json_object"),
             thinking: thinkingConfiguration(for: configuration),
-            stream: false
-        )
-        request.httpBody = try JSONEncoder().encode(body)
-        return request
-    }
-
-    public static func connectivityTestRequest(
-        configuration: AIProviderConfiguration
-    ) throws -> URLRequest {
-        guard configuration.isUsable,
-              let baseURL = configuration.normalizedBaseURL else {
-            throw OpenAICompatibleError.unusableConfiguration
-        }
-
-        let endpoint = baseURL.appending(path: "chat/completions")
-        var request = URLRequest(url: endpoint)
-        request.httpMethod = "POST"
-        request.timeoutInterval = 30
-        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.setValue("Bearer \(configuration.normalizedAPIToken)", forHTTPHeaderField: "Authorization")
-
-        let body = OpenAIChatRequest(
-            model: configuration.normalizedModel,
-            messages: [
-                OpenAIMessage(role: "system", content: "Reply with exactly: pong"),
-                OpenAIMessage(role: "user", content: "ping")
-            ],
-            temperature: 0,
-            maxTokens: 8,
-            responseFormat: nil,
-            thinking: nil,
             stream: false
         )
         request.httpBody = try JSONEncoder().encode(body)
@@ -141,7 +133,8 @@ public enum OpenAICompatibleRequestFactory {
 
     private static func thinkingConfiguration(for configuration: AIProviderConfiguration) -> OpenAIThinkingConfig? {
         let model = configuration.normalizedModel.lowercased()
-        guard model.hasPrefix("deepseek-v4") else {
+        guard configuration.normalizedBaseURL?.host == "api.deepseek.com",
+              model == "deepseek-flash" || model.hasPrefix("deepseek-v4") else {
             return nil
         }
         return OpenAIThinkingConfig(type: "disabled")
@@ -151,7 +144,7 @@ public enum OpenAICompatibleRequestFactory {
 public struct OpenAIChatRequest: Codable, Equatable, Sendable {
     public var model: String
     public var messages: [OpenAIMessage]
-    public var temperature: Double
+    public var temperature: Double?
     public var maxTokens: Int?
     public var responseFormat: OpenAIResponseFormat?
     public var thinking: OpenAIThinkingConfig?
@@ -160,7 +153,7 @@ public struct OpenAIChatRequest: Codable, Equatable, Sendable {
     public init(
         model: String,
         messages: [OpenAIMessage],
-        temperature: Double,
+        temperature: Double?,
         maxTokens: Int? = nil,
         responseFormat: OpenAIResponseFormat? = nil,
         thinking: OpenAIThinkingConfig? = nil,

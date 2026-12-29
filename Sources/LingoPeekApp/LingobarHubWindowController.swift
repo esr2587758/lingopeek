@@ -14,21 +14,28 @@ final class LingobarHubWindowController {
         learning: LearningSharedData,
         onRelaunch: @escaping (LingobarHubLibraryItem) -> Void,
         onDeleteLearningContent: @escaping (String?) -> Void,
+        onCheckForUpdates: (() -> Void)? = nil,
+        onLanguageAction: ((String, LanguageAction) -> Void)? = nil,
         onPreviewSelection: ((String) -> Void)? = nil
     ) {
         state = LingobarHubState(learning: learning)
         state.onDeleteLearningContent = onDeleteLearningContent
+        state.onCheckForUpdates = onCheckForUpdates
+        state.onLanguageAction = onLanguageAction
         self.onRelaunch = onRelaunch
         self.onPreviewSelection = onPreviewSelection
     }
 
     func show(
         section: LingobarHubSection = .home,
+        settingsSection: LingobarSettingsSectionID? = nil,
         selectedCollectionID: UUID? = nil,
         selectedHistoryID: UUID? = nil,
         selectedCorpusID: UUID? = nil
     ) {
+        state.isVisible = true
         state.selectedSection = section
+        if let settingsSection { state.selectedSettingsSectionID = settingsSection }
         if let selectedCollectionID {
             state.collectionQuery = ""
             state.collectionFilter = .all
@@ -43,7 +50,15 @@ final class LingobarHubWindowController {
         window.makeMain()
     }
 
+    func newExpression(_ selection: String) -> Bool {
+        guard state.entryDraft == nil, state.pendingDeletion == nil else { return false }
+        show(section: .collection)
+        return state.beginEntry(selection)
+    }
+
     func close() {
+        state.isVisible = false
+        PronunciationPlayer.shared.stopAll()
         window?.orderOut(nil)
     }
 
@@ -72,7 +87,8 @@ final class LingobarHubWindowController {
         window.isOpaque = false
         window.hasShadow = true
         window.isMovableByWindowBackground = true
-        window.title = "Lingobar Hub"
+        window.title = AppDistribution.isStore ? "LingoPeek" : "Lingobar Hub"
+        window.identifier = NSUserInterfaceItemIdentifier("LingoPeek.learningWindow")
         window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
         window.onCancel = { [weak self] in
             self?.close()
@@ -100,9 +116,11 @@ final class LingobarHubWindowController {
     }
 
     private static func openAccessibilitySettings() {
+        #if !LINGOPEEK_APP_STORE
         if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
             NSWorkspace.shared.open(url)
         }
+        #endif
     }
 }
 

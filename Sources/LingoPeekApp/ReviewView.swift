@@ -2,9 +2,40 @@ import Foundation
 import LingobarCore
 import SwiftUI
 
+enum RecallStyle: String, CaseIterable, Identifiable {
+    case read = "读原句"
+    case gap = "填空"
+    case produce = "中译英"
+    var id: Self { self }
+
+    static func available(for prompt: ReviewPrompt) -> [Self] {
+        var options: [Self] = [.read]
+        if prompt.kind == .inContext { options.append(.gap) }
+        if prompt.meaning.range(of: #"\p{Han}"#, options: .regularExpression) != nil,
+           ExpressionMatcher.ranges(in: prompt.meaning, expression: prompt.expression).isEmpty {
+            options.append(.produce)
+        }
+        return options
+    }
+
+    func cue(for prompt: ReviewPrompt) -> AttributedString {
+        switch self {
+        case .read: prompt.cue
+        case .gap: AttributedString(prompt.passage.withBlanks)
+        case .produce: AttributedString(prompt.meaning)
+        }
+    }
+}
+
 struct ReviewView: View {
     let model: ReviewModel
+    var collection: [LingobarHubLibraryItem] = []
+    var onBrowseMaterials: (() -> Void)? = nil
+    var browseTitle = "去找表达"
+    var browseHint = "在「语料」或「收藏」里点「加入复习」，就能在这里练习。"
+    var onReturnHome: (() -> Void)? = nil
     @State private var cardToRemove: ReviewCard?
+    @FocusState private var writingAnswer: Bool
 
     var body: some View {
         ScrollView {
@@ -19,6 +50,7 @@ struct ReviewView: View {
             .padding(26)
             .frame(maxWidth: .infinity)
         }
+        .id(model.currentCard?.attempt)
         .onReceive(NotificationCenter.default.publisher(for: .NSCalendarDayChanged)) { _ in
             if model.errorMessage == nil { model.reload() }
         }
@@ -45,51 +77,56 @@ struct ReviewView: View {
         VStack(alignment: .leading, spacing: 18) {
             VStack(alignment: .leading, spacing: 6) {
                 Text("复习")
-                    .font(.largeTitle.weight(.semibold))
+                    .font(.system(size: 27, weight: .semibold))
                     .accessibilityAddTraits(.isHeader)
-                Text("按间隔回忆收藏和语料中的表达。")
-                    .foregroundStyle(.secondary)
+                Text("先回忆，再看答案。根据你的自评安排下次复习。")
+                    .foregroundStyle(HubColor.secondaryText)
             }
 
             if let message = model.errorMessage {
                 ReviewErrorNotice(model: model, message: message)
             }
 
-            VStack(alignment: .leading, spacing: 12) {
-                HStack(alignment: .center, spacing: 16) {
-                    VStack(alignment: .leading, spacing: 5) {
-                        Text("今日到期")
-                            .font(.callout.weight(.medium))
-                            .foregroundStyle(.secondary)
-                        Text("\(model.dueCount) 张")
-                            .font(.system(size: 32, weight: .semibold, design: .rounded))
-                            .monospacedDigit()
-                            .accessibilityIdentifier("review.due-count")
+            if model.cards.isEmpty {
+                if model.errorMessage == nil {
+                    VStack(alignment: .leading, spacing: 12) {
+                        Text("先挑一个想记住的表达")
+                            .font(.title3.weight(.semibold))
+                        Text(browseHint)
+                            .foregroundStyle(HubColor.secondaryText)
+                        if let onBrowseMaterials {
+                            Button(browseTitle, action: onBrowseMaterials)
+                                .buttonStyle(.borderedProminent)
+                                .controlSize(.large)
+                                .accessibilityIdentifier("review.browseMaterials")
+                        }
                     }
-                    Spacer()
-                    if model.dueCount > 0 {
-                        startButton("开始短练习")
+                    .reviewPanel()
+                }
+            } else {
+                let due = model.dueCount
+                if due > 0 {
+                    HStack(spacing: 16) {
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text("今天待复习 \(due) 张")
+                                .font(.title2.weight(.semibold))
+                                .monospacedDigit()
+                                .accessibilityIdentifier("review.due-count")
+                            Text("这一组练 \(min(ReviewSchedule.sessionLimit, due)) 张，随时可以结束。")
+                                .foregroundStyle(HubColor.secondaryText)
+                        }
+                        Spacer()
+                        startButton("开始复习")
                     }
-                }
-                if model.dueCount > 0 {
-                    Text("约 3 分钟 · 本组 \(min(ReviewSchedule.sessionLimit, model.dueCount)) 张")
-                        .font(.callout)
-                        .foregroundStyle(.secondary)
-                }
-            }
-            .reviewPanel()
-
-            if model.cards.isEmpty && model.errorMessage == nil {
-                ContentUnavailableView(
-                    "复习队列为空",
-                    systemImage: "rectangle.stack",
-                    description: Text("在收藏或语料详情中选择「加入复习」。")
-                )
-                .frame(maxWidth: .infinity)
-            } else if !model.cards.isEmpty {
-                if model.dueCount == 0 {
-                    Label("今天没有待复习的卡片", systemImage: "checkmark.circle")
-                        .foregroundStyle(.secondary)
+                    .reviewPanel()
+                } else if let next = model.nextDueDay {
+                    Label("下次复习 · \(dateText(next))", systemImage: "calendar")
+                        .font(.headline)
+                        .reviewPanel()
+                } else {
+                    Label("所有卡片都已暂停。点「恢复」可按原计划继续。", systemImage: "pause.circle")
+                        .foregroundStyle(HubColor.secondaryText)
+                        .reviewPanel()
                 }
                 queueList
             }
@@ -98,7 +135,7 @@ struct ReviewView: View {
 
     private var queueList: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text("队列")
+            Text("复习卡片")
                 .font(.headline)
                 .accessibilityAddTraits(.isHeader)
             let ranked = model.cards.sorted {
@@ -140,18 +177,35 @@ struct ReviewView: View {
 
     private func queueStatus(_ card: ReviewCard) -> String {
         if card.isPaused { return "已暂停" }
-        if model.isDue(card) { return "已到期" }
+        if model.isDue(card) { return "今天待复习" }
         return "下次复习 \(dateText(card.dueDay))"
     }
 
     @ViewBuilder
     private var practice: some View {
         if let card = model.currentCard {
+            let prompt = ReviewPrompt(material: card.material, context: model.selectedContext, collection: collection)
+            let options = RecallStyle.available(for: prompt)
+            let style = options.contains(model.recallStyle) ? model.recallStyle : .read
             HStack {
                 Text("短练习")
                     .font(.title.weight(.semibold))
                     .accessibilityAddTraits(.isHeader)
                 Spacer()
+                if !model.isRevealed, options.count > 1 {
+                    Picker("回忆方式", selection: Binding(
+                        get: { style }, set: { model.recallStyle = $0 }
+                    )) {
+                        ForEach(options) { option in
+                            Text(option == .read && prompt.kind == .meaning ? "看英文" : option.rawValue)
+                                .tag(option)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                    .frame(width: options.count == 3 ? 218 : 150)
+                    .accessibilityIdentifier("review.style")
+                }
                 Button("结束练习") { model.endPractice() }
                     .keyboardShortcut(".", modifiers: .command)
                     .help("结束练习（⌘.）")
@@ -159,157 +213,227 @@ struct ReviewView: View {
             ProgressView(value: Double(model.practiceEvents.count), total: Double(model.totalInPractice)) {
                 Text("第 \(model.sessionPosition) 张 · 共 \(model.totalInPractice) 张")
                     .monospacedDigit()
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(HubColor.secondaryText)
             }
+            .tint(HubColor.accent)
             if let message = model.errorMessage {
                 ReviewErrorNotice(model: model, message: message)
             }
             if model.isRevealed {
-                answerPanel(card.material)
+                answerPanel(prompt, style: style)
                 ratingPanel(card)
             } else {
-                recallPanel(card.material)
+                recallPanel(prompt, style: style, contextCount: card.material.contexts.count)
             }
             if let event = model.practiceEvents.last {
-                Label("上一张下次复习 \(dateText(event.nextDueDay))", systemImage: "calendar")
+                Label("上一张 · \(dateText(event.nextDueDay)) 再复习", systemImage: "calendar")
                     .font(.callout)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(HubColor.secondaryText)
             }
         }
     }
 
-    private func recallPanel(_ material: ReviewMaterial) -> some View {
-        VStack(alignment: .leading, spacing: 15) {
-            Text("先回忆")
-                .font(.headline)
-                .accessibilityAddTraits(.isHeader)
-            if !material.contexts.isEmpty {
-                Picker("练习语境", selection: Binding(
-                    get: { model.contextIndex },
-                    set: { model.chooseContext($0) }
-                )) {
-                    Text("原始语境").tag(nil as Int?)
-                    ForEach(material.contexts.indices, id: \.self) { index in
-                        Text("已存语境 \(index + 1)").tag(Optional(index))
+    private func recallPanel(_ prompt: ReviewPrompt, style: RecallStyle, contextCount: Int) -> some View {
+        VStack(alignment: .leading, spacing: 18) {
+            HStack {
+                Text(question(for: prompt, style: style))
+                    .font(.headline)
+                    .foregroundStyle(HubColor.secondaryText)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityAddTraits(.isHeader)
+                Spacer()
+                if contextCount > 0 {
+                    Button {
+                        model.nextContext()
+                    } label: {
+                        HStack(spacing: 6) {
+                            Label("换一句", systemImage: "arrow.triangle.2.circlepath")
+                            Text("\(model.contextPosition) / \(contextCount + 1)")
+                                .monospacedDigit()
+                        }
                     }
+                    .fixedSize()
+                    .help("切换已保存的原句，仍然只复习这张卡片。")
+                    .accessibilityIdentifier("review.context")
                 }
-                .fixedSize()
-                .accessibilityIdentifier("review.context")
             }
-            Text(recallCue(for: material))
-                .font(.title2.weight(.medium))
+            Text(style.cue(for: prompt))
+                .font(.system(size: 23, weight: .medium, design: style == .produce ? .default : .serif))
+                .lineSpacing(4)
                 .fixedSize(horizontal: false, vertical: true)
                 .accessibilityIdentifier("review.cue")
-            Text(recallInstruction(for: material))
-                .font(.callout)
-                .foregroundStyle(.secondary)
-            Button {
-                model.reveal()
-            } label: {
-                HStack(spacing: 10) {
-                    Text("揭晓答案")
-                    Text("空格").font(.caption).opacity(0.8)
+            if prompt.kind == .selfPractice {
+                Text("没有保存释义，请按自己的熟悉程度自评。")
+                    .font(.callout)
+                    .foregroundStyle(HubColor.secondaryText)
+            } else if let hint = prompt.spellingHint {
+                Text(hint)
+                    .font(.callout)
+                    .foregroundStyle(HubColor.secondaryText)
+            }
+            if style != .read {
+                if style == .gap && RecallStyle.available(for: prompt).contains(.produce) {
+                    Text("提示 · " + prompt.meaning)
+                        .foregroundStyle(HubColor.secondaryText)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                TextField(
+                    style == .gap ? "试着填入缺少的部分，或直接口答" : "试着用这个表达造句，或直接口答",
+                    text: Binding(get: { model.practiceDraft }, set: { model.practiceDraft = String($0.prefix(500)) }),
+                    axis: .vertical
+                )
+                .textFieldStyle(.roundedBorder)
+                .controlSize(.large)
+                .font(.system(size: 15))
+                .lineLimit(1...3)
+                .focused($writingAnswer)
+                .accessibilityLabel(style == .gap ? "填入缺少的部分" : "用英语造句")
+                .accessibilityIdentifier("review.write")
+            }
+            HStack(spacing: 12) {
+                Button {
+                    writingAnswer = false
+                    model.reveal()
+                } label: {
+                    HStack(spacing: 10) {
+                        Text(prompt.kind == .selfPractice ? "开始自评" : "揭晓答案")
+                        Text(writingAnswer ? "⌘↩" : "空格").font(.caption).opacity(0.8)
+                    }
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.large)
+                .keyboardShortcut(writingAnswer ? .return : .space, modifiers: writingAnswer ? .command : [])
+                .accessibilityIdentifier("review.reveal")
+                if style != .read {
+                    Text("只供本次对照，不保存、不发送")
+                        .font(.caption)
+                        .foregroundStyle(HubColor.secondaryText)
                 }
             }
-            .buttonStyle(.borderedProminent)
-            .controlSize(.large)
-            .keyboardShortcut(.space, modifiers: [])
-            .accessibilityIdentifier("review.reveal")
         }
         .reviewPanel()
     }
 
-    private func recallCue(for material: ReviewMaterial) -> String {
-        let original = material.originalSentence.isEmpty ? material.expression : material.originalSentence
-        let answer = model.selectedContext?.sentence ?? original
-        let expression = material.expression
-        let expressionKey = ReviewMaterial.normalizedExpressionKey(expression)
-        let answerKey = ReviewMaterial.normalizedExpressionKey(answer)
-        if model.selectedContext != nil {
-            let cloze = answer.replacingOccurrences(of: expression, with: "____", options: .caseInsensitive)
-            if cloze != answer { return cloze }
+    private func question(for prompt: ReviewPrompt, style: RecallStyle) -> String {
+        if style == .gap { return "补全原句，注意时态和代词的位置。" }
+        if style == .produce { return "想起对应的英语表达，再用它说一句话。" }
+        return switch prompt.kind {
+        case .inContext: "「\(prompt.expression)」在这里是什么意思？"
+        case .meaning: "这个表达是什么意思？"
+        case .fillGap: "回想你保存的表达，补全原句。"
+        case .selfPractice: "试着用这个表达说一句话。"
         }
-        let meaning = model.selectedContext?.meaning ?? material.meaning
-        if expressionKey != answerKey && expressionKey != ReviewMaterial.normalizedExpressionKey(meaning) {
-            return expression
-        }
-        return expression.split(whereSeparator: \.isWhitespace).map { word in
-            if word.count > 1, let initial = word.first, initial.isASCII, initial.isLetter {
-                return "\(initial)____"
+    }
+
+    private func answerPanel(_ prompt: ReviewPrompt, style: RecallStyle) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Text(style == .read ? prompt.answerTitle : (prompt.isPersonalNote ? "我的笔记 · 参考表达" : "参考表达"))
+                    .font(.callout.weight(.semibold))
+                    .foregroundStyle(HubColor.secondaryText)
+                    .accessibilityAddTraits(.isHeader)
+                Spacer()
+                if !prompt.isExcerpt {
+                    SentenceAudioButton(text: prompt.sentence.isEmpty ? prompt.expression : prompt.sentence)
+                }
             }
-            return "____"
-        }.joined(separator: " ")
-    }
-
-    private func recallInstruction(for material: ReviewMaterial) -> String {
-        if model.selectedContext != nil { return "试着回想这个表达在所选语境中的用法。" }
-        if material.originalSentence.isEmpty { return "试着回想这个表达及其含义。" }
-        return "试着回想原句和释义。"
-    }
-
-    private func answerPanel(_ material: ReviewMaterial) -> some View {
-        VStack(alignment: .leading, spacing: 14) {
-            if let context = model.selectedContext {
-                answerField("已存语境", text: context.sentence)
-                if !context.meaning.isEmpty { answerField("语境释义", text: context.meaning) }
+            Text(style == .read && prompt.kind == .inContext ? prompt.meaning : prompt.expression)
+                .font(.title2.weight(.semibold))
+                .fixedSize(horizontal: false, vertical: true)
+                .textSelection(.enabled)
+            if prompt.kind == .meaning || (style != .read && !prompt.meaning.isEmpty) {
+                Text(prompt.meaning)
+                    .font(.title3)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .textSelection(.enabled)
+            }
+            if style != .read, !model.practiceDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 Divider()
+                Text(style == .gap ? "我的填空" : "我的造句")
+                    .font(.callout.weight(.semibold))
+                    .foregroundStyle(HubColor.secondaryText)
+                Text(HighlightedExpression(model.practiceDraft, expression: prompt.expression).attributed)
+                    .font(.system(size: 17))
+                    .fixedSize(horizontal: false, vertical: true)
+                    .textSelection(.enabled)
             }
-            if material.originalSentence.isEmpty {
-                answerField("表达", text: material.expression)
-                Text("这条资料暂无已存原句。")
+            if prompt.sentence.isEmpty {
+                Text(prompt.meaning.isEmpty ? "这张卡只保存了表达。你能用它独立造句吗？" : "这张卡没有保存原句。")
                     .font(.callout)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(HubColor.secondaryText)
             } else {
-                answerField("原句", text: material.originalSentence)
+                Divider()
+                Text(prompt.passage.attributed)
+                    .font(.system(size: 18, design: .serif))
+                    .lineSpacing(3)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .textSelection(.enabled)
+                if prompt.isExcerpt {
+                    DisclosureGroup("查看完整原文") {
+                        Text(prompt.sentence)
+                            .textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                }
+                if prompt.meaning.isEmpty {
+                    Text("这条语境没有保存释义。")
+                        .font(.callout)
+                        .foregroundStyle(HubColor.secondaryText)
+                }
             }
-            answerField("释义", text: material.meaning.isEmpty ? "这条资料暂无已存释义。" : material.meaning)
         }
         .reviewPanel()
         .accessibilityIdentifier("review.answer")
     }
 
-    private func answerField(_ title: String, text: String) -> some View {
-        VStack(alignment: .leading, spacing: 5) {
-            Text(title)
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(.secondary)
-                .accessibilityAddTraits(.isHeader)
-            Text(text)
-                .font(.body)
-                .fixedSize(horizontal: false, vertical: true)
-                .textSelection(.enabled)
-        }
-    }
-
     private func ratingPanel(_ card: ReviewCard) -> some View {
-        VStack(alignment: .leading, spacing: 9) {
-            Text("回忆得怎么样？")
-                .font(.headline)
-                .accessibilityAddTraits(.isHeader)
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text("回忆得怎么样？")
+                    .font(.headline)
+                    .accessibilityAddTraits(.isHeader)
+                Spacer()
+                Text("快捷键 1–4")
+                    .font(.callout)
+                    .foregroundStyle(HubColor.secondaryText)
+            }
             HStack(spacing: 8) {
-                ratingButton("忘了", key: "1", rating: .forgot, attempt: card.attempt)
-                ratingButton("模糊", key: "2", rating: .vague, attempt: card.attempt)
-                ratingButton("记得", key: "3", rating: .remembered, attempt: card.attempt)
-                ratingButton("熟练", key: "4", rating: .fluent, attempt: card.attempt)
+                ratingButton("忘了", key: "1", rating: .forgot, card: card)
+                ratingButton("模糊", key: "2", rating: .vague, card: card)
+                ratingButton("记得", key: "3", rating: .remembered, card: card)
+                ratingButton("熟练", key: "4", rating: .fluent, card: card)
             }
         }
     }
 
-    private func ratingButton(_ title: String, key: KeyEquivalent, rating: ReviewRating, attempt: ReviewAttempt) -> some View {
-        Button {
-            model.score(rating, for: attempt)
+    private func ratingButton(_ title: String, key: KeyEquivalent, rating: ReviewRating, card: ReviewCard) -> some View {
+        let interval = card.nextReviewLabel(for: rating)
+        return Button {
+            model.score(rating, for: card.attempt)
         } label: {
-            HStack(spacing: 7) {
-                Text(title)
-                Text(String(key.character))
-                    .font(.caption.monospacedDigit())
-                    .foregroundStyle(.secondary)
+            VStack(spacing: 5) {
+                HStack(spacing: 7) {
+                    Text(title)
+                        .font(.body.weight(.semibold))
+                    Text(String(key.character))
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(HubColor.secondaryText)
+                        .frame(width: 18, height: 17)
+                        .background(HubColor.chip, in: RoundedRectangle(cornerRadius: 4))
+                }
+                Text("\(interval)复习")
+                    .font(.callout.monospacedDigit())
+                    .foregroundStyle(HubColor.secondaryText)
             }
-            .fixedSize()
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 5)
         }
+        .buttonStyle(.bordered)
+        .buttonBorderShape(.roundedRectangle(radius: 9))
         .controlSize(.large)
         .keyboardShortcut(key, modifiers: [])
-        .accessibilityLabel(title)
+        .accessibilityLabel("\(title)，\(interval)复习")
+        .accessibilityHint("快捷键 \(String(key.character))")
         .accessibilityIdentifier("review.rate.\(rating.rawValue)")
     }
 
@@ -317,7 +441,7 @@ struct ReviewView: View {
         VStack(alignment: .leading, spacing: 16) {
             Image(systemName: "checkmark.circle.fill")
                 .font(.system(size: 26, weight: .medium))
-                .foregroundStyle(Color.accentColor)
+                .foregroundStyle(HubColor.ok)
                 .accessibilityHidden(true)
             Text("本组练习完成")
                 .font(.title.weight(.semibold))
@@ -325,15 +449,27 @@ struct ReviewView: View {
             Text("已复习 \(model.practiceEvents.count) 张。")
                 .foregroundStyle(.secondary)
             if let next = model.practiceEvents.map(\.nextDueDay).min() {
-                Label("本组最早下次复习 \(dateText(next))", systemImage: "calendar")
+                Label("这组卡片最早在 \(dateText(next)) 再复习", systemImage: "calendar")
                     .foregroundStyle(.secondary)
             }
             if let message = model.errorMessage {
                 ReviewErrorNotice(model: model, message: message)
             }
+            if model.dueCount > 0 {
+                Text("今天还有 \(model.dueCount) 张待复习。")
+            }
             HStack {
                 Button("返回队列") { model.endPractice() }
-                if model.dueCount > 0 { startButton("再练一组") }
+                if model.dueCount > 0 {
+                    startButton("再练一组")
+                } else if let onReturnHome {
+                    Button("回学习首页") {
+                        model.endPractice()
+                        onReturnHome()
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .accessibilityIdentifier("review.returnHome")
+                }
             }
         }
         .reviewPanel()
@@ -355,19 +491,40 @@ struct ReviewView: View {
 struct ReviewEnqueueButton: View {
     let model: ReviewModel
     let material: ReviewMaterial
-    @State private var failed = false
+    var identifier = "review.enqueue"
+    var onEnqueue: (() -> Void)? = nil
+    var onViewQueue: ((ReviewCard) -> Void)? = nil
+    var compact = false
+    @State private var failedSource: ReviewSourceKey?
 
     var body: some View {
         let card = model.snapshot.card(for: material)
         VStack(alignment: .leading, spacing: 6) {
             Button {
-                failed = !model.enqueue(material)
+                if let card, let onViewQueue {
+                    onViewQueue(card)
+                } else if let onEnqueue {
+                    onEnqueue()
+                } else {
+                    failedSource = model.enqueue(material) ? nil : material.source
+                }
             } label: {
-                Label(card == nil ? "加入复习" : "已加入复习", systemImage: card == nil ? "plus" : "checkmark")
+                if let card, onViewQueue != nil {
+                    let label = card.isPaused ? "已暂停 · 管理" :
+                        (model.isDue(card) ? "开始今日复习" : "查看复习计划")
+                    Label(label, systemImage: card.isPaused ? "pause.circle" : "checkmark.circle")
+                        .frame(maxWidth: compact ? nil : .infinity)
+                        .help("已加入复习。不会重置这张卡片的进度。")
+                } else if let card {
+                    Label(card.isPaused ? "已暂停复习" : "已加入复习", systemImage: card.isPaused ? "pause.circle" : "checkmark")
+                } else {
+                    Label("加入复习", systemImage: "plus")
+                        .frame(maxWidth: onViewQueue == nil || compact ? nil : .infinity)
+                }
             }
-            .disabled(card != nil || material.expression.isEmpty)
-            .accessibilityIdentifier("review.enqueue")
-            if failed && card == nil {
+            .disabled((onViewQueue == nil && onEnqueue == nil && card != nil) || material.expression.isEmpty)
+            .accessibilityIdentifier(identifier)
+            if failedSource == material.source && card == nil {
                 Text("加入复习失败，请重试。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
@@ -404,10 +561,10 @@ private extension View {
     }
 
     func reviewPanelBackground() -> some View {
-        background(.quaternary.opacity(0.34), in: RoundedRectangle(cornerRadius: 12))
+        background(HubColor.card, in: RoundedRectangle(cornerRadius: 12))
             .overlay {
                 RoundedRectangle(cornerRadius: 12)
-                    .strokeBorder(.quaternary, lineWidth: 1)
+                    .strokeBorder(HubColor.hairline, lineWidth: 1)
                     .allowsHitTesting(false)
             }
     }

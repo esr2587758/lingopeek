@@ -46,11 +46,13 @@ public struct GrowthEvent: Equatable, Identifiable, Sendable {
     public let id: UUID
     public let occurredAt: Date
     public let activity: Activity
+    public let expressionKey: String?
 
-    public init(id: UUID, occurredAt: Date, activity: Activity) {
+    public init(id: UUID, occurredAt: Date, activity: Activity, expressionKey: String? = nil) {
         self.id = id
         self.occurredAt = occurredAt
         self.activity = activity
+        self.expressionKey = expressionKey
     }
 }
 
@@ -84,6 +86,7 @@ public struct GrowthDashboard: Equatable, Sendable {
     public let encounterCount: Int
     public let reviewCount: Int
     public let selfRecall: Tally
+    public let distinctRecall: Tally
     public let objectiveAccuracy: Tally
     public let repeatedlyForgotten: [ForgottenItem]
     public let recentSources: [GrowthSource]
@@ -106,6 +109,7 @@ public struct GrowthDashboard: Equatable, Sendable {
         let sourcesByID = Dictionary(sources.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         var eventIDs: Set<UUID> = []
         var selfRecall = Tally()
+        var latestRatings: [String: (date: Date, remembered: Bool)] = [:]
         var objectiveAccuracy = Tally()
         var latestEncounters = sourcesByID.compactMapValues { source in
             source.lastSeenAt.flatMap { $0 <= now ? $0 : nil }
@@ -139,8 +143,13 @@ public struct GrowthDashboard: Equatable, Sendable {
                 days[dayIndex].reviews += 1
                 if let rating {
                     selfRecall.total += 1
-                    if rating == .remembered || rating == .fluent {
-                        selfRecall.successes += 1
+                    let remembered = rating == .remembered || rating == .fluent
+                    if remembered { selfRecall.successes += 1 }
+                    if let key = event.expressionKey {
+                        let family = CorpusExpression.familyKey(for: key)
+                        if !family.isEmpty, event.occurredAt >= (latestRatings[family]?.date ?? .distantPast) {
+                            latestRatings[family] = (event.occurredAt, remembered)
+                        }
                     }
                 }
                 if let isCorrect {
@@ -156,6 +165,7 @@ public struct GrowthDashboard: Equatable, Sendable {
         self.encounterCount = days.reduce(0) { $0 + $1.encounters }
         self.reviewCount = days.reduce(0) { $0 + $1.reviews }
         self.selfRecall = selfRecall
+        self.distinctRecall = Tally(successes: latestRatings.values.filter(\.remembered).count, total: latestRatings.count)
         self.objectiveAccuracy = objectiveAccuracy
         self.repeatedlyForgotten = forgottenCards.compactMap { cardID, value in
             guard value.count >= 2, let sourceID = value.sourceID, let source = sourcesByID[sourceID] else {

@@ -5,7 +5,6 @@ import SwiftUI
 
 @MainActor
 final class LingobarController: NSObject, NSWindowDelegate {
-    private static let setupPanelSize = NSSize(width: 720, height: 360)
     private static let selectionPanelSize = NSSize(width: 720, height: 492)
     private static let grammarPanelSize = NSSize(width: 720, height: 812)
     private static let selectionLoadingPanelSize = NSSize(width: 720, height: 441)
@@ -23,7 +22,9 @@ final class LingobarController: NSObject, NSWindowDelegate {
     private let viewModel: LingobarViewModel
     private let learning: LearningSharedData
     private let panelDefaults: UserDefaults
+    #if !LINGOPEEK_APP_STORE
     private let selectionReader = SelectionReader()
+    #endif
     private lazy var hubWindowController = LingobarHubWindowController(
         learning: learning,
         onRelaunch: { [weak self] item in self?.presentFromHub(item) },
@@ -31,15 +32,23 @@ final class LingobarController: NSObject, NSWindowDelegate {
             guard let self, viewModel.discardLearningContent(matching: text) else { return }
             hide()
         },
+        onCheckForUpdates: appUpdater?.checkForUpdatesAction,
+        onLanguageAction: { [weak self] text, action in
+            self?.presentStudyText(text, action: action)
+        },
         onPreviewSelection: AppSettings.isLearningPreview ? { [weak self] selection in
             self?.presentPreviewSelection(selection)
         } : nil
     )
     private var panel: NSPanel?
+    private var selectionBodyHeight: CGFloat = 300
     private var statusItem: NSStatusItem?
+    #if !LINGOPEEK_APP_STORE
     private var hotKeyManager: HotKeyManager?
+    #endif
     private var hotKeyObserver: NSObjectProtocol?
     private var settingsObserver: NSObjectProtocol?
+    private var serviceObserver: NSObjectProtocol?
     private var appActivationObserver: NSObjectProtocol?
     private var workspaceActivationObserver: NSObjectProtocol?
     private var focusReturnApplication: NSRunningApplication?
@@ -87,6 +96,7 @@ final class LingobarController: NSObject, NSWindowDelegate {
             }
         }
         updateStatusItemVisibility()
+        #if !LINGOPEEK_APP_STORE
         if AppSettings.allowsDesktopInput {
             hotKeyManager = HotKeyManager()
             registerConfiguredHotKeys()
@@ -100,6 +110,12 @@ final class LingobarController: NSObject, NSWindowDelegate {
             Task { @MainActor in
                 self?.registerConfiguredHotKeys()
             }
+        }
+    #endif
+        serviceObserver = NotificationCenter.default.addObserver(
+            forName: AIServiceStore.didChange, object: AIServiceStore.shared, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.viewModel.aiServiceDidChange() }
         }
         settingsObserver = NotificationCenter.default.addObserver(
             forName: AppSettings.settingsDidChangeNotification,
@@ -123,7 +139,10 @@ final class LingobarController: NSObject, NSWindowDelegate {
             DispatchQueue.main.async { [weak self] in
                 self?.hubWindowController.show(section: openHubOnLaunch)
             }
-        } else if ProcessInfo.processInfo.environment["LINGOPEEK_UI_TEST_INPUT"] == "1" {
+            return
+        }
+        #if !LINGOPEEK_APP_STORE
+        if ProcessInfo.processInfo.environment["LINGOPEEK_UI_TEST_INPUT"] == "1" {
             DispatchQueue.main.async { [weak self] in
                 self?.presentInputWorkflow()
             }
@@ -133,9 +152,13 @@ final class LingobarController: NSObject, NSWindowDelegate {
                 self?.presentUITestSelection(uiTestSelection)
             }
         }
+        #endif
     }
 
     func stop() {
+        PronunciationPlayer.shared.stopAll()
+        viewModel.stopPronunciation()
+    #if !LINGOPEEK_APP_STORE
         hotKeyManager?.unregister()
         registeredInputHotKey = nil
         registeredSelectionHotKey = nil
@@ -144,9 +167,14 @@ final class LingobarController: NSObject, NSWindowDelegate {
             NotificationCenter.default.removeObserver(hotKeyObserver)
             self.hotKeyObserver = nil
         }
+    #endif
         if let settingsObserver {
             NotificationCenter.default.removeObserver(settingsObserver)
             self.settingsObserver = nil
+        }
+        if let serviceObserver {
+            NotificationCenter.default.removeObserver(serviceObserver)
+            self.serviceObserver = nil
         }
         if let appActivationObserver {
             NotificationCenter.default.removeObserver(appActivationObserver)
@@ -175,6 +203,7 @@ final class LingobarController: NSObject, NSWindowDelegate {
         panel.isVisible ? hide() : present()
     }
 
+    #if !LINGOPEEK_APP_STORE
     func present() {
         if AppSettings.isLearningPreview {
             hubWindowController.show()
@@ -220,6 +249,9 @@ final class LingobarController: NSObject, NSWindowDelegate {
         show(panel)
     }
 
+    #else
+    func present() { showHub() }
+    #endif
     private func presentPreviewSelection(_ selection: String) {
         viewModel.presentSelectionLauncher(selection: selection, sourceAppName: "离线示例")
         let panel = ensurePanel()
@@ -228,6 +260,7 @@ final class LingobarController: NSObject, NSWindowDelegate {
         show(panel)
     }
 
+    #if !LINGOPEEK_APP_STORE
     private func registerConfiguredHotKeys() {
         let inputHotKey = AppSettings.inputHotKey
         if inputHotKey != registeredInputHotKey {
@@ -418,6 +451,7 @@ final class LingobarController: NSObject, NSWindowDelegate {
         emptySelectionPollCount = 0
     }
 
+    #endif
     private var isLingoPeekFrontmost: Bool {
         NSWorkspace.shared.frontmostApplication?.processIdentifier == ProcessInfo.processInfo.processIdentifier
     }
@@ -502,7 +536,7 @@ final class LingobarController: NSObject, NSWindowDelegate {
     }
 
     private func updateStatusItemVisibility() {
-        if AppSettings.showMenuBarIcon {
+        if !AppDistribution.isStore && AppSettings.showMenuBarIcon {
             installStatusItem()
         } else {
             removeStatusItem()
@@ -540,7 +574,7 @@ final class LingobarController: NSObject, NSWindowDelegate {
         panel.hidesOnDeactivate = false
         panel.isMovableByWindowBackground = false
         panel.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary, .transient]
-        panel.title = "Lingobar"
+        panel.title = AppDistribution.isStore ? "LingoPeek" : "Lingobar"
         panel.delegate = self
         panel.contentView = NSHostingView(
             rootView: LingobarRootView(
@@ -549,7 +583,17 @@ final class LingobarController: NSObject, NSWindowDelegate {
                     self?.hide()
                 },
                 onOpenSettings: { [weak self] in
-                    self?.hubWindowController.show(section: .settings)
+                    guard let self else { return }
+                    if viewModel.mode == .setup {
+                        hide()
+                        hubWindowController.show(section: .settings, settingsSection: .ai)
+                    } else {
+                        hubWindowController.show(section: .settings)
+                    }
+                },
+                onOpenAISettings: { [weak self] in
+                    self?.hide()
+                    self?.showAISettings()
                 },
                 onOpenAccessibility: { [weak self] in
                     guard !AppSettings.usesIsolatedUITestData else { return }
@@ -563,6 +607,17 @@ final class LingobarController: NSObject, NSWindowDelegate {
                 onOpenCorpus: { [weak self] id in
                     self?.hide()
                     self?.hubWindowController.show(section: .corpus, selectedCorpusID: id)
+                },
+                onSelectionBodyHeight: { [weak self] height in
+                    // Size to the measured content on the next turn, outside SwiftUI layout.
+                    DispatchQueue.main.async { [weak self] in
+                        guard let self, viewModel.mode == .selection, viewModel.canUseResult,
+                              viewModel.grammarResult == nil, height.isFinite, height > 0 else { return }
+                        let measured = min(300, max(130, ceil(height)))
+                        guard selectionBodyHeight != measured else { return }
+                        selectionBodyHeight = measured
+                        resizePanelForCurrentState()
+                    }
                 }
             )
         )
@@ -574,41 +629,46 @@ final class LingobarController: NSObject, NSWindowDelegate {
     private var contentSize: NSSize {
         let baseSize = switch viewModel.mode {
         case .setup:
-            Self.setupPanelSize
+            NSSize(width: 720, height: LingobarRootView.setupHeight)
         case .launcher:
             NSSize(width: 216, height: 46)
         case .selection:
-            if viewModel.action.builtInAction == .grammar, viewModel.grammarResult != nil {
+            if viewModel.usesCompactRecoveryPanel {
+                NSSize(width: 720, height: LingobarRootView.recoveryHeight)
+            } else if viewModel.action.builtInAction == .grammar, viewModel.grammarResult != nil {
                 Self.grammarPanelSize
             } else if viewModel.isLoading {
                 Self.selectionLoadingPanelSize
             } else {
-                Self.selectionPanelSize
+                NSSize(width: Self.selectionPanelSize.width, height: Self.selectionPanelSize.height - 300 + selectionBodyHeight)
             }
         case .input:
-            if viewModel.isLoading {
+            if viewModel.usesCompactRecoveryPanel {
+                NSSize(width: 720, height: LingobarRootView.recoveryHeight)
+            } else if viewModel.isLoading {
                 Self.inputLoadingPanelSize
             } else {
                 viewModel.showsResult ? Self.inputResultPanelSize : Self.inputEmptyPanelSize
             }
         }
-        guard viewModel.isFollowUpOpen else {
-            return baseSize
-        }
-        return NSSize(
-            width: baseSize.width + Self.followUpGap + Self.followUpPaneWidth,
-            height: max(baseSize.height, Self.followUpMinimumHeight)
-        )
+        let screen = placementVisibleFrame(for: panel?.frame.origin ?? savedPanelOrigin() ?? NSEvent.mouseLocation)
+        let width = viewModel.isFollowUpOpen
+            ? min(baseSize.width + Self.followUpGap + Self.followUpPaneWidth, max(baseSize.width, screen.width - 48))
+            : baseSize.width
+        let preferredHeight = viewModel.isFollowUpOpen ? max(baseSize.height, Self.followUpMinimumHeight) : baseSize.height
+        return NSSize(width: width, height: min(preferredHeight, max(1, screen.height - 48)))
     }
 
     private func resizePanelForCurrentState() {
         guard let panel else {
             return
         }
+        let top = panel.frame.maxY
         updatePanelProgrammatically {
             panel.setContentSize(contentSize)
         }
-        let origin = clampedOrigin(panel.frame.origin, size: panel.frame.size, in: placementVisibleFrame(for: panel.frame.origin))
+        let anchored = NSPoint(x: panel.frame.minX, y: top - panel.frame.height)
+        let origin = clampedOrigin(anchored, size: panel.frame.size, in: placementVisibleFrame(for: anchored))
         if origin != panel.frame.origin {
             updatePanelProgrammatically {
                 panel.setFrameOrigin(origin)
@@ -728,6 +788,23 @@ final class LingobarController: NSObject, NSWindowDelegate {
     }
 
     @objc private func showHubFromMenu() {
+        showHub()
+    }
+
+    func showHubSettings() {
+        hubWindowController.show(section: .settings)
+    }
+
+    @discardableResult
+    func showNewExpression(_ selection: String = "") -> Bool {
+        hubWindowController.newExpression(selection)
+    }
+
+    func showAISettings() {
+        hubWindowController.show(section: .settings, settingsSection: .ai)
+    }
+
+    func showHub() {
         hubWindowController.show(section: .home)
     }
 
@@ -735,10 +812,32 @@ final class LingobarController: NSObject, NSWindowDelegate {
         NSApp.terminate(nil)
     }
 
+    #if !LINGOPEEK_APP_STORE
     private static func openAccessibilitySettings() {
         if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
             NSWorkspace.shared.open(url)
         }
+    }
+
+    #else
+    private static func openAccessibilitySettings() {}
+    #endif
+    private func presentStudyText(_ text: String, action: LanguageAction) {
+        guard AppSettings.aiConfiguration.isUsable else {
+            showAISettings()
+            return
+        }
+        focusReturnWindow = NSApp.keyWindow
+        focusReturnApplication = nil
+        hide()
+        viewModel.present(
+            selection: text, sourceAppName: "手动输入", requestedActionID: action.actionID,
+            recordsLearningEncounter: action == .translate, prefillsClipboard: false
+        )
+        let panel = ensurePanel()
+        panel.setContentSize(contentSize)
+        position(panel)
+        show(panel)
     }
 
     private func presentFromHub(_ item: LingobarHubLibraryItem) {
@@ -774,7 +873,9 @@ final class LingobarController: NSObject, NSWindowDelegate {
                 resultSnapshots: item.resultSnapshots
             )
         case .requestLLM:
-            viewModel.reopenInlineSelection(selectedText)
+            // Items without a snapshot must never send text just because they were opened.
+            _ = hubWindowController.newExpression(selectedText)
+            return
         }
         let panel = ensurePanel()
         panel.setContentSize(contentSize)

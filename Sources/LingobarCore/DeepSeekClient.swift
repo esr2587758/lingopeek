@@ -12,8 +12,8 @@ public enum DeepSeekError: LocalizedError, Equatable, Sendable {
             "DeepSeek API key is missing."
         case .invalidResponse:
             "DeepSeek returned an invalid response."
-        case .server(let statusCode, let message):
-            "DeepSeek request failed with HTTP \(statusCode): \(message)"
+        case .server(let statusCode, _):
+            "DeepSeek request failed with HTTP \(statusCode)."
         case .emptyCompletion:
             "DeepSeek returned an empty completion."
         }
@@ -29,13 +29,13 @@ public struct DeepSeekClient: Sendable {
     public init(
         baseURL: URL = URL(string: "https://api.deepseek.com")!,
         apiKey: String,
-        model: String = "deepseek-v4-flash",
-        urlSession: URLSession = .shared
+        model: String = "deepseek-flash",
+        urlSession: URLSession? = nil
     ) {
         self.baseURL = baseURL
         self.apiKey = apiKey
         self.model = model
-        self.urlSession = urlSession
+        self.urlSession = urlSession ?? OpenAICompatibleClient.session
     }
 
     public func complete(system: String, user: String) async throws -> String {
@@ -50,13 +50,12 @@ public struct DeepSeekClient: Sendable {
             system: system,
             user: user
         )
-        let (data, response) = try await urlSession.data(for: request)
+        let (data, response) = try await urlSession.data(for: request, delegate: AIRequestDelegate.shared)
         guard let http = response as? HTTPURLResponse else {
             throw DeepSeekError.invalidResponse
         }
         guard (200..<300).contains(http.statusCode) else {
-            let message = String(data: data, encoding: .utf8) ?? "No response body"
-            throw DeepSeekError.server(statusCode: http.statusCode, message: message)
+            throw DeepSeekError.server(statusCode: http.statusCode, message: "")
         }
 
         let decoded = try JSONDecoder().decode(DeepSeekChatResponse.self, from: data)

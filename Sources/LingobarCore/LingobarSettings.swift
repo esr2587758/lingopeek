@@ -93,7 +93,7 @@ public enum LingobarAIProvider: String, CaseIterable, Identifiable, Codable, Sen
         case .openAI:
             ["gpt-4o", "gpt-4o-mini"]
         case .openAICompatible:
-            ["deepseek-chat", "deepseek-reasoner"]
+            ["deepseek-flash", "deepseek-v4-pro"]
         }
     }
 
@@ -147,19 +147,19 @@ public enum LingobarAppearanceScheme: String, CaseIterable, Identifiable, Codabl
 
     public var title: String {
         switch self {
-        case .glass: "Tahoe 玻璃"
-        case .tool: "克制工具"
-        case .reader: "温暖阅读"
-        case .brand: "品牌珊瑚"
+        case .glass: "蓝紫"
+        case .tool: "青绿"
+        case .reader: "琥珀"
+        case .brand: "珊瑚"
         }
     }
 
     public var subtitle: String {
         switch self {
-        case .glass: "系统浅玻璃 · 系统蓝"
-        case .tool: "深色 · 键盘优先"
-        case .reader: "暖色 · 衬线阅读"
-        case .brand: "品牌色调"
+        case .glass: "默认强调色"
+        case .tool: "青绿色高亮"
+        case .reader: "暖色高亮"
+        case .brand: "珊瑚色高亮"
         }
     }
 }
@@ -193,7 +193,8 @@ public struct LingobarSettingsSnapshot: Equatable, Sendable {
         .rewrite,
         .examples,
         .collect,
-        .pronounce
+        .pronounce,
+        .nuance
     ]
 
     public init(
@@ -260,6 +261,7 @@ public struct LingobarSettingsSnapshot: Equatable, Sendable {
     }
 
     public mutating func selectAIProvider(_ provider: LingobarAIProvider) {
+        apiToken = ""
         aiProvider = provider
         model = provider.defaultModel
         baseURLString = provider.defaultBaseURLString
@@ -336,7 +338,8 @@ public struct LingobarSettingsSnapshot: Equatable, Sendable {
         .translate,
         .grammar,
         .rewrite,
-        .examples
+        .examples,
+        .nuance
     ]
 
     public static let chineseMixedDefaultActions: [LanguageAction] = [

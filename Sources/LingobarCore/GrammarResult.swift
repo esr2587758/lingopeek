@@ -2286,8 +2286,8 @@ public extension GrammarResult {
                 GrammarTrunkItem(w: "assumptions", role: .object)
             ],
             dropped: [
-                "published last year（后置定语·分词）",
-                "long-held（前置定语）",
+                "published last year（修饰 findings，说明研究结果是在去年公布的）",
+                "long-held（修饰 assumptions，表示这些假设长期以来都被接受）",
                 "that memory is consolidated while we sleep（同位语从句）"
             ],
             coreZh: "这些研究结果质疑了某些假设。"
@@ -2382,4 +2382,88 @@ public extension GrammarResult {
             type: "句型"
         )
     )
+}
+
+/// A reading sequence is available only when the removed spans and the core
+/// account for the same sentence. Never splice rewritten model text into it.
+public struct GrammarReadingPlan: Equatable, Sendable {
+    public struct Layer: Equatable, Sendable {
+        public let text: String
+        public let explanation: String
+        fileprivate let range: Range<String.Index>
+    }
+
+    public let source: String
+    public let layers: [Layer]
+
+    public init?(_ result: GrammarResult) {
+        let sentence = result.sourceSentence
+        let core = result.trunk.core.map(\.w).joined(separator: " ")
+        guard !sentence.isEmpty, !result.trunk.dropped.isEmpty,
+              result.trunk.dropped.count <= 12,
+              result.trunk.core.contains(where: { $0.role == .predicate }),
+              !Self.words(core).isEmpty else { return nil }
+
+        var found: [Layer] = []
+        for item in result.trunk.dropped {
+            var fragment = item.trimmingCharacters(in: .whitespacesAndNewlines)
+            var explanation = ""
+            if fragment.hasSuffix("）"), let delimiter = fragment.firstIndex(of: "（") {
+                explanation = String(fragment[fragment.index(after: delimiter)..<fragment.index(before: fragment.endIndex)])
+                fragment = String(fragment[..<delimiter]).trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+            guard let first = Self.words(fragment).first,
+                  !["not", "no", "never", "neither", "nor", "unless", "if", "without", "except", "only"].contains(first),
+                  !first.hasSuffix("n't"),
+                  let range = Self.uniqueRange(of: fragment, in: sentence),
+                  !found.contains(where: { $0.range.overlaps(range) }) else { return nil }
+
+            let original = String(sentence[range])
+            let chunk = result.chunks.first { $0.text.caseInsensitiveCompare(original) == .orderedSame }
+            let note = chunk?.note.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            if explanation.isEmpty || explanation == chunk?.label {
+                explanation = note.isEmpty ? explanation : note
+            }
+            found.append(Layer(text: original, explanation: explanation, range: range))
+        }
+
+        source = sentence
+        layers = found
+        let reduced = parts(through: 0).map(\.text).joined()
+        guard Self.words(reduced) == Self.words(core) else { return nil }
+    }
+
+    /// The order of the learning steps can differ from the source order.
+    /// Returning source slices preserves punctuation, original casing and quotes.
+    public func parts(through step: Int) -> [(text: String, isNew: Bool)] {
+        let step = min(max(step, 0), layers.count)
+        var start = source.startIndex
+        var parts: [(String, Bool)] = []
+        for (index, layer) in layers.enumerated().sorted(by: { $0.element.range.lowerBound < $1.element.range.lowerBound }) {
+            parts.append((String(source[start..<layer.range.lowerBound]), false))
+            parts.append((index < step ? layer.text : "…", index + 1 == step))
+            start = layer.range.upperBound
+        }
+        parts.append((String(source[start...]), false))
+        return parts
+    }
+
+    private static func words(_ text: String) -> [String] {
+        text.lowercased().replacingOccurrences(of: "’", with: "'")
+            .split { !$0.isLetter && !$0.isNumber && $0 != "'" && $0 != "-" }.map(String.init)
+    }
+
+    private static func uniqueRange(of fragment: String, in source: String) -> Range<String.Index>? {
+        let terms = fragment.split(whereSeparator: \.isWhitespace).map {
+            NSRegularExpression.escapedPattern(for: String($0))
+                .replacingOccurrences(of: "’", with: "'")
+                .replacingOccurrences(of: "'", with: "['’]")
+        }
+        let boundary = #"[\p{L}\p{M}\p{N}'’-]"#
+        let pattern = "(?<!\(boundary))" + terms.joined(separator: #"\s+"#) + "(?!\(boundary))"
+        guard let regex = try? NSRegularExpression(pattern: pattern, options: .caseInsensitive) else { return nil }
+        let matches = regex.matches(in: source, range: NSRange(source.startIndex..., in: source))
+        guard matches.count == 1 else { return nil }
+        return Range(matches[0].range, in: source)
+    }
 }

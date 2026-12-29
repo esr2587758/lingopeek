@@ -3,7 +3,14 @@ import Foundation
 
 public enum CorpusExpression {
     public static func key(for text: String) -> String {
-        text.precomposedStringWithCanonicalMapping
+        // Most English expressions already have single spaces and ASCII spelling.
+        // Preserve the full Unicode folding path for accented text, curly apostrophes
+        // and whitespace that actually needs normalization.
+        if text.utf8.allSatisfy({ (32...126).contains($0) }),
+           !text.hasPrefix(" "), !text.hasSuffix(" "), !text.contains("  ") {
+            return text.lowercased()
+        }
+        return text.precomposedStringWithCanonicalMapping
             .folding(options: [.caseInsensitive, .widthInsensitive], locale: Locale(identifier: "en_US_POSIX"))
             .replacingOccurrences(of: "’", with: "'")
             .split(whereSeparator: \.isWhitespace)
@@ -11,8 +18,27 @@ public enum CorpusExpression {
             .precomposedStringWithCanonicalMapping
     }
 
+    /// Use only for expression identity. Full sentences, sources and captions
+    /// still compare literally so a correction cannot affect a different note.
+    public static func familyKey(for text: String) -> String {
+        ExpressionMatcher.canonicalExpression(key(for: text))
+    }
+
     public static func id(for text: String) -> UUID {
-        stableID(namespace: "expression", parts: [key(for: text)])
+        stableID(namespace: "expression", parts: [familyKey(for: text)])
+    }
+
+    /// Collection notes can contain generated source labels. Keep the original
+    /// notes intact, but don't teach a label as the meaning of an expression.
+    public static func studyMeaning(_ note: String, for expression: String) -> String? {
+        let text = note.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty, key(for: text) != key(for: expression) else { return nil }
+        switch text {
+        case "来自原文", "主改写", "追问回答": return nil
+        default:
+            if text.hasPrefix("例句 "), text.dropFirst(3).allSatisfy(\.isNumber) { return nil }
+            return text
+        }
     }
 
     // A selection without an explicit word/phrase label is only a candidate when short.
@@ -29,10 +55,7 @@ public enum CorpusExpression {
     )
 
     fileprivate static func occurs(_ expression: String, in sourceText: String) -> Bool {
-        let token = NSRegularExpression.escapedPattern(for: key(for: expression))
-        let pattern = #"(?<![\p{Latin}\p{M}\p{N}])(?<![\p{Latin}\p{M}]['-])"# + token
-            + #"(?![\p{Latin}\p{M}\p{N}])(?!['-][\p{Latin}\p{M}])"#
-        return key(for: sourceText).range(of: pattern, options: .regularExpression) != nil
+        !ExpressionMatcher.ranges(in: sourceText, expression: key(for: expression)).isEmpty
     }
 
     fileprivate static func stableID(namespace: String, parts: [String]) -> UUID {
@@ -155,12 +178,22 @@ public struct CorpusIndex: Sendable {
                 candidate.lastEncounteredAt = isLegacyEncounter ? record.createdAt : nil
                 return candidate
             })
-            let candidatesByID = Dictionary(uniqueKeysWithValues: historyCandidates.map {
-                (CorpusExpression.id(for: $0.expression), $0)
-            })
+            // Older lookup rows stored the exact inflected form. Resolve those IDs
+            // in memory, counting each family only once for this particular query.
+            var candidatesByID: [UUID: CorpusCandidate] = [:]
+            for candidate in historyCandidates {
+                let original = CorpusExpression.key(for: candidate.expression)
+                candidatesByID[CorpusExpression.id(for: original)] = candidate
+                if original != CorpusExpression.familyKey(for: original) {
+                    candidatesByID[CorpusExpression.stableID(namespace: "expression", parts: [original])] = candidate
+                }
+            }
             for lookup in recordLookups {
-                for expressionID in Set(lookup.expressionIDs) {
-                    guard var candidate = candidatesByID[expressionID] else { continue }
+                var counted: Set<UUID> = []
+                for storedID in lookup.expressionIDs {
+                    guard var candidate = candidatesByID[storedID] else { continue }
+                    let expressionID = CorpusExpression.id(for: candidate.expression)
+                    guard counted.insert(expressionID).inserted else { continue }
                     candidate.sourceAppName = CorpusCandidate.knownSource(lookup.sourceAppName)
                     candidate.date = lookup.occurredAt
                     candidate.encounterCount = 1
@@ -178,7 +211,7 @@ public struct CorpusIndex: Sendable {
         }
 
         self.lookupsByExpression = lookupIndex
-        self.entries = Dictionary(grouping: candidates, by: { CorpusExpression.key(for: $0.expression) })
+        self.entries = Dictionary(grouping: candidates, by: { CorpusExpression.familyKey(for: $0.expression) })
             .map { key, candidates in
                 Self.entry(key: key, candidates: candidates.sorted(by: CorpusCandidate.newerFirst))
             }
@@ -193,6 +226,8 @@ public struct CorpusIndex: Sendable {
 
     public func filtered(query: String, filter: CorpusFilter = .all) -> [CorpusEntry] {
         let key = CorpusExpression.key(for: query)
+        let family = CorpusExpression.familyKey(for: query)
+        if key.isEmpty, filter == .all { return entries }
         return entries.filter { entry in
             switch filter {
             case .all: break
@@ -202,7 +237,8 @@ public struct CorpusIndex: Sendable {
             }
 
             guard !key.isEmpty else { return true }
-            if CorpusExpression.key(for: entry.expression).contains(key) { return true }
+            let name = CorpusExpression.key(for: entry.expression)
+            if name.contains(key) || name == family { return true }
             return entry.contexts.contains { context in
                 ([context.sentence, context.sourceAppName].compactMap { $0 } + context.meanings).contains {
                     CorpusExpression.key(for: $0).contains(key)
@@ -261,7 +297,7 @@ public struct CorpusIndex: Sendable {
         }
         return CorpusEntry(
             id: CorpusExpression.id(for: key),
-            expression: candidates[0].expression,
+            expression: ExpressionMatcher.canonicalExpression(candidates[0].expression),
             contexts: contexts,
             encounterCount: candidates.reduce(0) { $0 + $1.encounterCount },
             lastEncounteredAt: candidates.compactMap(\.lastEncounteredAt).max(),
@@ -291,9 +327,10 @@ private struct CorpusCandidate {
         var candidates: [String: CorpusCandidate] = [:]
         let sourceKey = CorpusExpression.key(for: source)
 
-        func add(_ expression: String, meaning: String?, explicit: Bool) {
+        func add(_ expression: String, meaning: String?, explicit: Bool, pattern: Bool = false) {
             guard let expression = nonempty(expression),
-                  CorpusExpression.accepts(expression, explicit: explicit),
+                  CorpusExpression.accepts(expression, explicit: explicit) ||
+                    (pattern && expression.count <= 160 && ExpressionMatcher.isPattern(expression)),
                   CorpusExpression.occurs(expression, in: source) else { return }
             let key = CorpusExpression.key(for: expression)
             var candidate = candidates[key] ?? CorpusCandidate(
@@ -318,9 +355,10 @@ private struct CorpusCandidate {
             .compactMap { record.resultSnapshots[$0]?.result }
         for result in snapshots {
             if let item = result.defaultCollectionItem {
-                let explicit = wordOrPhraseTypes.contains(normalizedType(item.type))
+                let isPattern = patternTypes.contains(normalizedType(item.type))
+                let explicit = isPattern || wordOrPhraseTypes.contains(normalizedType(item.type))
                 if explicit || CorpusExpression.key(for: item.title) == sourceKey {
-                    add(item.title, meaning: item.note, explicit: explicit)
+                    add(item.title, meaning: item.note, explicit: explicit, pattern: isPattern)
                 }
             }
             for collocation in result.learningInsights.collocations {
@@ -341,14 +379,16 @@ private struct CorpusCandidate {
 
     static func collection(_ phrase: SavedPhrase) -> CorpusCandidate? {
         let type = normalizedType(phrase.type)
+        let isPattern = patternTypes.contains(type)
         guard let expression = nonempty(phrase.title),
-              wordOrPhraseTypes.contains(type) || textTypes.contains(type),
-              CorpusExpression.accepts(expression, explicit: wordOrPhraseTypes.contains(type)) else { return nil }
+              isPattern || wordOrPhraseTypes.contains(type) || textTypes.contains(type),
+              CorpusExpression.accepts(expression, explicit: isPattern || wordOrPhraseTypes.contains(type)) ||
+                (isPattern && expression.count <= 160 && ExpressionMatcher.isPattern(expression)) else { return nil }
         let key = CorpusExpression.key(for: expression)
         let sentence = nonempty(phrase.sourceText).flatMap { source in
             CorpusExpression.key(for: source) == key ? nil : source
         }
-        let meaning = nonempty(phrase.note).flatMap { CorpusExpression.key(for: $0) == key ? nil : $0 }
+        let meaning = CorpusExpression.studyMeaning(phrase.note, for: expression)
         return CorpusCandidate(
             expression: expression,
             sentence: sentence,
@@ -382,9 +422,10 @@ private struct CorpusCandidate {
     }
 
     private static let wordOrPhraseTypes: Set<String> = [
-        "单词", "词", "词汇", "词组", "短语", "搭配", "固定搭配", "word", "phrase", "collocation"
+        "单词", "词", "词汇", "词组", "短语", "搭配", "常用语", "习语", "固定搭配", "word", "phrase", "collocation", "idiom"
     ]
     private static let textTypes: Set<String> = ["文本", "原文", "英文", "text"]
+    private static let patternTypes: Set<String> = ["句型", "pattern"]
 
     private static func normalizedType(_ type: String) -> String {
         CorpusExpression.key(for: type)

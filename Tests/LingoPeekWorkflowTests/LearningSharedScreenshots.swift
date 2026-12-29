@@ -1,13 +1,13 @@
 import AppKit
 import LingobarCore
 import SwiftUI
-import Testing
+import XCTest
 @testable import LingoPeekApp
 
 @MainActor
 enum LearningSharedScreenshots {
     static var isEnabled: Bool {
-        ProcessInfo.processInfo.environment["LINGOPEEK_LEARNING_SCREENSHOTS"] != nil
+        ProcessInfo.processInfo.environment["LINGOPEEK_LEARNING_SCREENSHOTS"]?.isEmpty == false
     }
 
     static func hub(_ name: String, state: LingobarHubState) throws {
@@ -38,6 +38,8 @@ enum LearningSharedScreenshots {
         )
     }
 
+    static let revisitHistoryPoint = CGPoint(x: 486, y: 429)
+
     static func clickResult(_ point: CGPoint, model: LingobarViewModel, onOpenCorpus: @escaping (UUID) -> Void) throws {
         try click(
             point,
@@ -57,10 +59,10 @@ enum LearningSharedScreenshots {
     }
 
     static func click(_ point: CGPoint, in window: NSWindow) throws {
-        let height = try #require(window.contentView?.bounds.height)
+        let height = try XCTUnwrap(window.contentView?.bounds.height)
         let location = NSPoint(x: point.x, y: height - point.y)
         for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
-            let event = try #require(NSEvent.mouseEvent(
+            let event = try XCTUnwrap(NSEvent.mouseEvent(
                 with: type, location: location, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
                 windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1
             ))
@@ -74,14 +76,22 @@ enum LearningSharedScreenshots {
     }
 
     private static func capture(_ name: String, view: some View, size: NSSize) throws {
-        guard let path = ProcessInfo.processInfo.environment["LINGOPEEK_LEARNING_SCREENSHOTS"] else { return }
+        guard isEnabled else { return }
         let (window, host) = hosted(view: view, size: size)
         defer { window.close() }
-        let bounds = NSRect(origin: .zero, size: size)
-        let bitmap = try #require(host.bitmapImageRepForCachingDisplay(in: bounds))
+        try capture(name, host: host)
+    }
+
+    static func capture(_ name: String, host: NSView) throws {
+        guard let path = ProcessInfo.processInfo.environment["LINGOPEEK_LEARNING_SCREENSHOTS"], !path.isEmpty else { return }
+        let output = URL(fileURLWithPath: path, isDirectory: true)
+        try FileManager.default.createDirectory(at: output, withIntermediateDirectories: true)
+        host.layoutSubtreeIfNeeded()
+        let bounds = host.bounds
+        let bitmap = try XCTUnwrap(host.bitmapImageRepForCachingDisplay(in: bounds))
         host.cacheDisplay(in: bounds, to: bitmap)
-        let data = try #require(bitmap.representation(using: .png, properties: [:]))
-        try data.write(to: URL(fileURLWithPath: path, isDirectory: true).appending(path: name), options: .atomic)
+        let data = try XCTUnwrap(bitmap.representation(using: .png, properties: [:]))
+        try data.write(to: output.appending(path: name), options: .atomic)
     }
 
     static func hosted<Content: View>(view: Content, size: NSSize) -> (NSWindow, NSView) {

@@ -1,21 +1,25 @@
 import AppKit
 import LingobarCore
 import SwiftUI
-import Testing
+import XCTest
 @testable import LingoPeekApp
 
-@MainActor
-struct CorpusReadingEvidence {
-    @Test
-    func renderCorpusInBothAppearances() throws {
+final class CorpusReadingEvidence: XCTestCase {
+    @MainActor
+    func testRenderCorpusInBothAppearances() throws {
         let environment = ProcessInfo.processInfo.environment
-        guard let output = environment["LINGOPEEK_CORPUS_EVIDENCE"] else { return }
+        guard AppSettings.usesIsolatedUITestData,
+              let output = environment["LINGOPEEK_CORPUS_EVIDENCE"], !output.isEmpty else {
+            throw XCTSkip("Set an isolated test directory and LINGOPEEK_CORPUS_EVIDENCE to capture corpus windows.")
+        }
         let directory = URL(fileURLWithPath: output, isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         let fixture = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: fixture) }
         let data = try seed(fixture)
         if let seedOutput = environment["LINGOPEEK_CORPUS_SEED"] {
             let destination = URL(fileURLWithPath: seedOutput, isDirectory: true)
+            try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: true)
             for file in try FileManager.default.contentsOfDirectory(at: fixture, includingPropertiesForKeys: nil) {
                 try Data(contentsOf: file).write(to: destination.appending(path: file.lastPathComponent))
             }
@@ -24,36 +28,54 @@ struct CorpusReadingEvidence {
         NSApplication.shared.setActivationPolicy(.prohibited)
         let state = LingobarHubState(learning: data)
         state.showCorpus(CorpusExpression.id(for: "set aside"))
-        #expect(state.corpus.entries.count >= 20)
-        #expect(state.corpus.entries.first?.encounterCount == 2)
+        XCTAssertGreaterThanOrEqual(state.corpus.entries.count, 20)
+        XCTAssertEqual(state.corpus.entries.first?.encounterCount, 2)
 
         for (name, width, height, appearance) in [
             ("dark-920", 920, 624, NSAppearance.Name.darkAqua),
             ("light-920", 920, 624, NSAppearance.Name.aqua),
-            ("dark-760", 760, 570, NSAppearance.Name.darkAqua)
+            ("dark-760", 760, 570, NSAppearance.Name.darkAqua),
+            ("light-760", 760, 570, NSAppearance.Name.aqua)
         ] {
             let (window, host) = makeWindow(state: state, width: width, height: height, appearance: appearance)
-            defer { window.orderOut(nil) }
-            try capture(host, to: directory.appending(path: name + ".png"))
+            defer { window.close() }
+            XCTAssertEqual(host.bounds.width, CGFloat(width), accuracy: 1)
+            let image = try capture(host, to: directory.appending(path: name + ".png"))
+            for scroll in scrollViews(in: host) {
+                let document = try XCTUnwrap(scroll.documentView)
+                XCTAssertLessThanOrEqual(document.frame.width, scroll.contentSize.width + 1, name)
+            }
+            // Sample the empty top margins and detail inset, away from glyphs and controls.
+            let scale = CGFloat(image.pixelsWide) / host.bounds.width
+            func brightness(_ x: CGFloat, _ y: CGFloat) throws -> CGFloat {
+                let pixel = image.colorAt(x: Int(x * scale), y: Int(y * scale))
+                return try XCTUnwrap(pixel?.usingColorSpace(.sRGB)).brightnessComponent
+            }
+            let sidebar = try brightness(110, 12)
+            let canvas = try brightness(440, 12)
+            XCTAssertLessThan(sidebar, 0.25)
+            XCTAssertLessThan(abs(sidebar - canvas), 0.02)
+            XCTAssertLessThan(try brightness(host.bounds.width - 70, 148), 0.30)
         }
 
         var revisited: LingobarHubLibraryItem?
         let (window, host) = makeWindow(
             state: state, width: 920, height: 624, appearance: .darkAqua, onRelaunch: { revisited = $0 }
         )
-        defer { window.orderOut(nil) }
+        defer { window.close() }
 
         let scrollViews = scrollViews(in: host)
-        #expect(scrollViews.count == 2)
+        XCTAssertEqual(scrollViews.count, 2)
         for scroll in scrollViews {
-            #expect(scroll.scrollerStyle == .legacy)
-            let thumb = try #require(scroll.verticalScroller)
-            #expect(thumb.knobProportion > 0 && thumb.knobProportion < 1)
+            XCTAssertEqual(scroll.scrollerStyle, .legacy)
+            let thumb = try XCTUnwrap(scroll.verticalScroller)
+            XCTAssertGreaterThan(thumb.knobProportion, 0)
+            XCTAssertLessThan(thumb.knobProportion, 1)
             print("Corpus legacy scroller \(scroll.frame.width) pt, knob \(thumb.knobProportion)")
         }
-        let detail = try #require(scrollViews.max { $0.frame.width < $1.frame.width })
-        let bottom = try #require(detail.documentView?.frame.height) - detail.contentView.bounds.height
-        #expect(bottom > 0)
+        let detail = try XCTUnwrap(scrollViews.max { $0.frame.width < $1.frame.width })
+        let bottom = try XCTUnwrap(detail.documentView?.frame.height) - detail.contentView.bounds.height
+        XCTAssertGreaterThan(bottom, 0)
         detail.contentView.scroll(to: NSPoint(x: 0, y: bottom))
         detail.reflectScrolledClipView(detail.contentView)
         host.layoutSubtreeIfNeeded()
@@ -62,36 +84,36 @@ struct CorpusReadingEvidence {
         try LearningSharedScreenshots.click(CGPoint(x: 280, y: 248), in: window)
         try capture(host, to: directory.appending(path: "dark-920-reselected.png"))
         try LearningSharedScreenshots.click(CGPoint(x: 828, y: 170), in: window)
-        #expect(data.review.cards.first?.material.expression == "follow through")
+        XCTAssertEqual(data.review.cards.first?.material.expression, "follow through")
         try capture(host, to: directory.appending(path: "dark-920-review.png"))
-        try LearningSharedScreenshots.click(CGPoint(x: 486, y: 418), in: window)
-        #expect(revisited?.sourceText == "It takes patience to follow through on a plan.")
-        #expect(try data.lookups.load().count == 8)
+        try LearningSharedScreenshots.click(LearningSharedScreenshots.revisitHistoryPoint, in: window)
+        XCTAssertEqual(revisited?.sourceText, "It takes patience to follow through on a plan.")
+        XCTAssertEqual(try data.lookups.load().count, 8)
 
         try LearningSharedScreenshots.click(CGPoint(x: 282, y: 109), in: window)
-        let editor = try #require(window.firstResponder as? NSTextInputClient)
+        let editor = try XCTUnwrap(window.firstResponder as? NSTextInputClient)
         editor.insertText("not a match", replacementRange: NSRange(location: NSNotFound, length: 0))
         settle()
-        #expect(self.scrollViews(in: host).isEmpty)
+        XCTAssertTrue(self.scrollViews(in: host).isEmpty)
         try capture(host, to: directory.appending(path: "dark-920-no-match.png"))
         try LearningSharedScreenshots.click(CGPoint(x: 784, y: 107), in: window)
-        #expect(self.scrollViews(in: host).count == 2)
+        XCTAssertEqual(self.scrollViews(in: host).count, 2)
 
         try LearningSharedScreenshots.click(CGPoint(x: 270, y: 247), in: window)
         try sendKey(UInt16(125), text: String(UnicodeScalar(NSDownArrowFunctionKey)!), in: window)
         try capture(host, to: directory.appending(path: "dark-920-keyboard.png"))
 
         try LearningSharedScreenshots.click(CGPoint(x: 828, y: 170), in: window)
-        #expect(data.review.cards.contains { $0.material.expression == "take a closer look" })
+        XCTAssertTrue(data.review.cards.contains { $0.material.expression == "take a closer look" })
 
         state.showCorpus(CorpusExpression.id(for: "wrap up"))
         settle()
         try capture(host, to: directory.appending(path: "dark-920-deep-link.png"))
-        let list = try #require(self.scrollViews(in: host).min { $0.frame.width < $1.frame.width })
-        #expect(list.contentView.bounds.minY > 0)
-        print("Corpus interaction assertions complete")
+        let list = try XCTUnwrap(self.scrollViews(in: host).min { $0.frame.width < $1.frame.width })
+        XCTAssertGreaterThan(list.contentView.bounds.minY, 0)
     }
 
+    @MainActor
     private func seed(_ directory: URL) throws -> LearningSharedData {
         let data = LearningSharedData(directory: directory)
         let longSentence = """
@@ -141,6 +163,7 @@ struct CorpusReadingEvidence {
         return data
     }
 
+    @MainActor
     private func makeWindow(
         state: LingobarHubState, width: Int, height: Int, appearance: NSAppearance.Name,
         onRelaunch: @escaping (LingobarHubLibraryItem) -> Void = { _ in }
@@ -172,34 +195,41 @@ struct CorpusReadingEvidence {
         return (window, host)
     }
 
+    @MainActor
     private func settle() {
         RunLoop.current.run(until: Date().addingTimeInterval(0.12))
     }
 
+    @MainActor
     private func sendKey(_ code: UInt16, text: String, in window: NSWindow) throws {
         let event = try keyEvent(code, text: text, in: window)
         window.sendEvent(event)
         settle()
     }
 
+    @MainActor
     private func keyEvent(_ code: UInt16, text: String, in window: NSWindow) throws -> NSEvent {
-        try #require(NSEvent.keyEvent(
+        try XCTUnwrap(NSEvent.keyEvent(
             with: .keyDown, location: .zero, modifierFlags: [],
             timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
             context: nil, characters: text, charactersIgnoringModifiers: text, isARepeat: false, keyCode: code
         ))
     }
 
+    @MainActor
     private func scrollViews(in view: NSView) -> [NSScrollView] {
         let descendants = view.subviews.flatMap { scrollViews(in: $0) }
         return (view as? NSScrollView).map { [$0] + descendants } ?? descendants
     }
 
-    private func capture(_ host: NSView, to url: URL) throws {
-        let bitmap = try #require(host.bitmapImageRepForCachingDisplay(in: host.bounds))
+    @MainActor
+    @discardableResult
+    private func capture(_ host: NSView, to url: URL) throws -> NSBitmapImageRep {
+        let bitmap = try XCTUnwrap(host.bitmapImageRepForCachingDisplay(in: host.bounds))
         host.cacheDisplay(in: host.bounds, to: bitmap)
-        let data = try #require(bitmap.representation(using: .png, properties: [:]))
+        let data = try XCTUnwrap(bitmap.representation(using: .png, properties: [:]))
         try data.write(to: url)
+        return bitmap
     }
 }
 

@@ -162,7 +162,7 @@ struct DesktopComponentTests {
         let path = try #require(ProcessInfo.processInfo.environment["LINGOPEEK_QA_COMPONENT_MOCK_RUN"])
         let client = try #require(AppSettings.makeAIClient())
         try #require(client.configuration.normalizedBaseURL?.host == "127.0.0.1")
-        try Data("2".utf8).write(to: URL(fileURLWithPath: path).appending(path: "fail-next"))
+        try Data("1".utf8).write(to: URL(fileURLWithPath: path).appending(path: "fail-next"))
         let data = LearningSharedData()
         let model = LingobarViewModel(store: data.phrases, historyStore: data.history, makeAIClient: { client })
         let sentence = "Maya moved the blue lantern beside the window."

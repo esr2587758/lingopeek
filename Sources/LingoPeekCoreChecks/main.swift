@@ -21,11 +21,11 @@ func checkLocalLanguageEngine() throws {
     let engine = LocalLanguageEngine()
 
     try check(
-        LanguageAction.selectionActions.map(\.title) == ["翻译", "语法", "改写", "例句", "保存", "发音"],
+        LanguageAction.selectionActions.map(\.title) == ["翻译", "语法", "改写", "例句", "保存", "发音", "语感"],
         "selection actions should use canonical Lingobar order and vocabulary"
     )
     try check(
-        LanguageAction.selectionActions.map(\.id) == ["translate", "grammar", "rewrite", "examples", "collect", "pronounce"],
+        LanguageAction.selectionActions.map(\.id) == ["translate", "grammar", "rewrite", "examples", "collect", "pronounce", "nuance"],
         "selection action IDs should use canonical Lingobar semantics"
     )
     try check(
@@ -433,13 +433,13 @@ func checkLingobarSettingsSnapshotBehavior() throws {
     var settings = LingobarSettingsSnapshot.defaultValue
     try check(settings.launchAtLogin, "settings should default to launch at login enabled")
     try check(settings.showMenuBarIcon, "settings should default to showing the menu bar icon")
-    try check(settings.appearanceScheme == .glass, "settings should default to Tahoe glass appearance")
+    try check(settings.appearanceScheme == .glass, "settings should preserve the default blue accent ID")
     try check(
-        LingobarAppearanceScheme.allCases.map(\.title) == ["Tahoe 玻璃", "克制工具", "温暖阅读", "品牌珊瑚"],
-        "appearance picker should expose the restored scheme cards"
+        LingobarAppearanceScheme.allCases.map(\.title) == ["蓝紫", "青绿", "琥珀", "珊瑚"],
+        "appearance picker should expose the four Hub accent colors"
     )
     try check(settings.aiProvider == .openAICompatible, "settings should keep the MVP's OpenAI-compatible provider as the default")
-    try check(settings.model == "deepseek-chat", "settings should keep DeepSeek-compatible default model")
+    try check(settings.model == "deepseek-flash", "new settings should use the current DeepSeek Flash model")
     try check(settings.baseURLString == "https://api.deepseek.com", "settings should keep DeepSeek-compatible default base URL")
     try check(!settings.setupGateStatus.aiAccessConfigured, "empty API token should leave AI setup incomplete")
 
@@ -448,13 +448,14 @@ func checkLingobarSettingsSnapshotBehavior() throws {
     try check(settings.setupGateStatus.requiredAction == .useLingobar, "API token and Accessibility should complete setup")
 
     settings.selectAIProvider(.openAI)
+    try check(settings.apiToken.isEmpty, "switching providers must not forward the old API key")
     try check(settings.model == "gpt-4o", "selecting OpenAI should pick the first OpenAI model")
     try check(settings.baseURLString == "https://api.openai.com/v1", "selecting OpenAI should update the compatible base URL")
     settings.selectAIProvider(.claudeAnthropic)
     try check(settings.model == "claude-opus-4-8", "selecting Claude should pick the restored first Claude model")
 
     try check(
-        settings.actionOrder == [.grammar, .translate, .rewrite, .examples, .collect, .pronounce],
+        settings.actionOrder == [.grammar, .translate, .rewrite, .examples, .collect, .pronounce, .nuance],
         "settings should default language actions to the restored settings prototype order"
     )
     settings.moveAction(.rewrite, before: .grammar)
@@ -1750,7 +1751,8 @@ func checkLingobarViewModelHistoryRecordingSourceGate() throws {
     try check(!helper.contains("Task.detached(priority: .utility)"), "history recording should persist immediately for fast Hub visibility")
     try check(helper.contains("historyStore.append(record)"), "recording helper should append through the injected history store immediately")
     try check(
-        helper.doesNotContainAny([
+        helper.contains("guard recordsCurrentRequest && AppSettings.recordsHistory else") &&
+        helper.replacingOccurrences(of: "AppSettings.recordsHistory", with: "").doesNotContainAny([
             "AppSettings",
             "AIProviderConfiguration",
             "OpenAICompatibleClient",
@@ -1786,7 +1788,8 @@ func checkGrammarStagedDecodingRecoverySourceGate() throws {
 
     let decoder = try sourceRegion(source, from: "static func decodeGrammar", to: "private static func decodeObject")
     try check(decoder.contains("grammarSpinePrompt()"), "grammar decode should start with a compact spine request")
-    try check(decoder.contains("decodeGrammarSpine"), "grammar decode should recover when the first compact spine response is not JSON")
+    try check(decoder.contains("decodeGrammarSpine") && !decoder.contains("GrammarSpineCompletion.recovery"),
+              "grammar requires an actual response before requesting additional sections")
     try check(decoder.contains("GrammarResult.normalizedChunks"), "grammar spine should normalize chunks before rendering")
     try check(decoder.contains("await onSpine(partial)"), "grammar decode should publish a partial spine before slower sections finish")
     try check(
@@ -1799,7 +1802,8 @@ func checkGrammarStagedDecodingRecoverySourceGate() throws {
     )
 
     let decodeObject = try sourceRegion(source, from: "private static func decodeObject", to: "private static func decodeStructured")
-    try check(decodeObject.contains("for attempt in 0..<2"), "grammar JSON section decode should retry once on schema drift")
+    try check(decodeObject.contains("for attempt in 0..<2") && decodeObject.contains("catch is DecodingError where attempt == 0"),
+              "grammar should retry only a malformed model response, once")
     try check(
         decodeObject.contains("Previous response was not valid for the requested schema"),
         "grammar JSON retry should force a schema-only response"
@@ -2262,7 +2266,7 @@ func checkLingobarHubShellSourceGate() throws {
     try check(viewSource.contains("private let detailWidth: CGFloat = 320"), "Hub shell should preserve the 320px detail column")
     try check(viewSource.contains("case collection") && viewSource.contains("case history") && viewSource.contains("case settings"), "Hub should model the three native sections")
     try check(viewSource.contains("\"收藏\"") && viewSource.contains("\"历史\"") && viewSource.contains("\"设置\""), "Hub navigation should use the requested Chinese labels")
-    try check(viewSource.contains("\"已就绪\"") && viewSource.contains("\"需完成必填项\""), "Hub footer should reflect setup readiness")
+    try check(viewSource.contains("\"已就绪\"") && viewSource.contains("\"划词待设置\""), "Hub footer should reflect setup readiness")
     try check(viewSource.contains("HubSettingsSubnavButton"), "Hub settings should use the reference-style horizontal subnav")
     try check(
         appVersionSource.contains("CFBundleShortVersionString") &&
@@ -2563,12 +2567,13 @@ func checkLingobarInputModeIssue9SourceGate() throws {
             resultBody.contains("rewriteVariantRows"),
         "rewrite input mode should promote the primary rewrite and keep variants separate"
     )
-    let rewritePrimaryHelpers = try sourceRegion(rootViewSource, from: "private var rewritePrimaryCard", to: "private func translationVariant")
+    let presentation = try String(
+        contentsOf: root.appending(path: "Sources/LingoPeekApp/ResultPresentation.swift"), encoding: .utf8
+    )
     try check(
-        rewritePrimaryHelpers.contains("rewriteSummaryLooksLikeMetaText") &&
-            rewritePrimaryHelpers.contains("containsCJKCharacters(viewModel.result.summary)") &&
-            rewritePrimaryHelpers.contains("isRewritePrimaryLabel"),
-        "rewrite UI should avoid showing AI meta summaries as the highlighted result"
+        presentation.contains("rewriteSummaryLooksLikeMetaText") && presentation.contains("isRewritePrimaryLabel") &&
+            rootViewSource.contains("viewModel.primaryResultText") && viewModelSource.contains("pasteboard.setString(primaryResultText"),
+        "rewrite display and copy should use the same primary English result"
     )
     let rewritePrompt = try sourceRegion(viewModelSource, from: "case .rewrite:", to: "case .grammar:")
     try check(

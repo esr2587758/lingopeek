@@ -2,11 +2,19 @@ import LingobarCore
 import SwiftUI
 
 public struct GrammarResultPanel: View {
-    public var result: GrammarResult
+    public var result: GrammarResult {
+        didSet { readingPlan = GrammarReadingPlan(result) }
+    }
     public var learningInsightsOverride: LingobarLearningInsights?
+    private let readingControls: ((String) -> AnyView)?
     public var onCollect: ((LingobarCollectionFragment) -> Void)?
 
-    @State private var selectedView: GrammarVizView
+    private var readingPlan: GrammarReadingPlan?
+    @State private var chosenView: GrammarVizView?
+    @State private var restored = 0
+    private var selectedView: GrammarVizView {
+        chosenView ?? (readingPlan != nil && result.sourceSentence.split(whereSeparator: \.isWhitespace).count >= 10 ? .trunk : .annotated)
+    }
     @State private var hoveredRole: GrammarRole?
     @State private var openChunkID: String?
     private var initialDependencyHoveredChunkID: String?
@@ -14,34 +22,50 @@ public struct GrammarResultPanel: View {
 
     public init(
         result: GrammarResult,
-        initialView: GrammarVizView = .annotated,
+        initialView: GrammarVizView? = nil,
         initialDependencyHoveredChunkID: String? = nil,
         initialDependencyHoveredDependencyID: String? = nil,
         learningInsightsOverride: LingobarLearningInsights? = nil,
+        readingControls: ((String) -> AnyView)? = nil,
         onCollect: ((LingobarCollectionFragment) -> Void)? = nil
     ) {
         self.result = result
         self.learningInsightsOverride = learningInsightsOverride
+        self.readingControls = readingControls
         self.onCollect = onCollect
-        self._selectedView = State(initialValue: initialView)
+        self.readingPlan = GrammarReadingPlan(result)
+        self._chosenView = State(initialValue: initialView)
         self.initialDependencyHoveredChunkID = initialDependencyHoveredChunkID
         self.initialDependencyHoveredDependencyID = initialDependencyHoveredDependencyID
     }
 
     public var body: some View {
         VStack(spacing: 0) {
-            sentenceSection
             viewTabs
+            if selectedView != .trunk || readingPlan == nil {
+                sentenceSection
+            }
             selectedTabContent
         }
         .frame(maxWidth: .infinity)
+        .onChange(of: result.sourceSentence) {
+            restored = 0
+            chosenView = nil
+            hoveredRole = nil
+            openChunkID = nil
+        }
+        .onChange(of: result.trunk) { restored = 0 }
     }
 
     private var selectedTabContent: some View {
         VStack(spacing: 0) {
             visualizationSection
-            patternSection
-            knowledgeSection
+            if !result.pattern.en.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                patternSection
+            }
+            if !displayedLearningInsights.isEmpty {
+                knowledgeSection
+            }
         }
         .accessibilityIdentifier("grammar-tab-content-\(selectedView.rawValue)")
     }
@@ -82,7 +106,7 @@ public struct GrammarResultPanel: View {
         GrammarWrapLayout(spacing: 6, rowSpacing: 6) {
             ForEach(GrammarVizView.allCases) { view in
                 Button {
-                    selectedView = view
+                    chosenView = view
                     hoveredRole = nil
                 } label: {
                     HStack(spacing: 6) {
@@ -104,6 +128,7 @@ public struct GrammarResultPanel: View {
                 }
                 .buttonStyle(.plain)
                 .help(view.help)
+                .accessibilityAddTraits(selectedView == view ? .isSelected : [])
                 .accessibilityIdentifier("grammar-tab-\(view.rawValue)")
             }
         }
@@ -188,10 +213,29 @@ public struct GrammarResultPanel: View {
             }
             .padding(.top, 4)
 
-            Text("点击任意成分，展开词性与形态 ↓")
-                .font(.system(size: 11))
-                .foregroundStyle(Color.lingoSubtle)
-                .padding(.top, 14)
+            HStack(spacing: 14) {
+                if !result.trunk.core.isEmpty {
+                    Button {
+                        chosenView = .trunk
+                        restored = 0
+                        hoveredRole = nil
+                    } label: {
+                        Label("先看句子主干", systemImage: "line.3.horizontal.decrease")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(Color.lingoAccentText)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .background(Color.lingoAccent.opacity(0.13), in: RoundedRectangle(cornerRadius: 7))
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("grammar.showTrunk")
+                    .accessibilityHint("先看句子说的是谁或什么，再看动作或状态。")
+                }
+                Text("点击彩色词块，查看词性和用法。")
+                    .font(.system(size: 12))
+                    .foregroundStyle(Color.lingoMuted)
+            }
+            .padding(.top, 14)
 
             VStack(alignment: .leading, spacing: 9) {
                 ForEach(result.chunks) { chunk in
@@ -220,43 +264,135 @@ public struct GrammarResultPanel: View {
         }
     }
 
+    @ViewBuilder
     private var trunkView: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            GrammarWrapLayout(spacing: 8, rowSpacing: 8) {
-                ForEach(result.trunk.core) { item in
-                    Text(item.w)
-                        .font(.system(size: 19, weight: .medium))
-                        .foregroundStyle(Color.lingoText)
-                        .padding(.horizontal, 11)
-                        .padding(.vertical, 5)
-                        .background(item.role.highlight, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 9, style: .continuous)
-                                .stroke(item.role.color, lineWidth: 1)
-                        )
-                }
-            }
-
-            Text(result.trunk.coreZh)
-                .font(.system(size: 14))
+        if let readingPlan {
+            guidedReading(readingPlan)
+        } else if result.trunk.dropped.isEmpty && result.trunk.core.contains(where: { !$0.w.isEmpty }) {
+            coreBlocks
+        } else {
+            Text("暂时没有可用的主干。可以先在「成分标注」中按原句顺序阅读。")
+                .font(.callout)
                 .foregroundStyle(Color.lingoMuted)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
 
-            GrammarWrapLayout(spacing: 7, rowSpacing: 7) {
-                Text("已省略的修饰成分")
-                    .font(.system(size: 11))
-                    .foregroundStyle(Color.lingoSubtle)
-                ForEach(result.trunk.dropped, id: \.self) { dropped in
-                    Text(dropped)
-                        .font(.system(size: 12))
-                        .foregroundStyle(Color.lingoSubtle)
-                        .strikethrough(true, color: Color.lingoSubtle)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 4)
-                        .background(Color.lingoChip, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+    private var coreBlocks: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            GrammarWrapLayout(spacing: 8, rowSpacing: 8) {
+                ForEach(Array(result.trunk.core.enumerated()), id: \.offset) { _, item in
+                    VStack(alignment: .leading, spacing: 5) {
+                        Text(item.role.zh)
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(Color.lingoMuted)
+                        Text(item.w)
+                            .font(.system(size: 18, weight: .medium))
+                            .foregroundStyle(Color.lingoText)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .accessibilityElement(children: .combine)
+                    .padding(.horizontal, 11)
+                    .padding(.vertical, 6)
+                    .background(item.role.highlight, in: RoundedRectangle(cornerRadius: 9))
+                    .overlay {
+                        RoundedRectangle(cornerRadius: 9)
+                            .stroke(item.role.color, lineWidth: 1)
+                    }
                 }
             }
-            .padding(.top, 4)
+            if !result.trunk.coreZh.isEmpty {
+                Text(result.trunk.coreZh)
+                    .font(.system(size: 14))
+                    .foregroundStyle(Color.lingoMuted)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
         }
+        .accessibilityIdentifier("grammar.reading.core")
+    }
+
+    private func guidedReading(_ plan: GrammarReadingPlan) -> some View {
+        let count = plan.layers.count
+        let step = min(restored, count)
+        return VStack(alignment: .leading, spacing: 13) {
+            HStack(spacing: 8) {
+                Text(step == 0 ? "先读主干" : (step == count ? "完整原句" : "补回修饰"))
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(Color.lingoText)
+                Text("\(step + 1) / \(count + 1)")
+                    .font(.callout.monospacedDigit())
+                    .foregroundStyle(Color.lingoMuted)
+                Spacer(minLength: 0)
+                if step > 0 {
+                    Button(step == count ? "重看主干" : "上一步") {
+                        restored = step == count ? 0 : step - 1
+                    }
+                    .buttonStyle(.plain)
+                    .foregroundStyle(Color.lingoMuted)
+                    .accessibilityIdentifier(step == count ? "grammar.restartReading" : "grammar.previousLayer")
+                }
+                if step < count {
+                    Button {
+                        restored = step + 1
+                    } label: {
+                        Label(step + 1 == count ? "还原整句" : "补回下一层", systemImage: "arrow.right")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(Color.lingoAccentText)
+                            .padding(.horizontal, 11)
+                            .padding(.vertical, 7)
+                            .background(Color.lingoAccentWeak, in: RoundedRectangle(cornerRadius: 8))
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("grammar.restoreNext")
+                }
+            }
+            if step == 0 {
+                coreBlocks
+            } else {
+                Text(restoredText(plan, step: step))
+                    .font(.system(size: 19))
+                    .foregroundStyle(Color.lingoText)
+                    .lineSpacing(5)
+                    .textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityIdentifier("grammar.reading.sentence")
+                let explanation = plan.layers[step - 1].explanation
+                if !explanation.isEmpty {
+                    Label(explanation, systemImage: "arrow.turn.down.right")
+                        .font(.system(size: 13))
+                        .foregroundStyle(Color.lingoAccentText)
+                        .lineSpacing(3)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .accessibilityIdentifier("grammar.reading.note")
+                }
+                if step == count && !result.chineseMeaning.isEmpty {
+                    Text(result.chineseMeaning)
+                        .font(.system(size: 14))
+                        .foregroundStyle(Color.lingoMuted)
+                        .lineSpacing(4)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            if !result.analysisScopeNote.isEmpty {
+                Text(result.analysisScopeNote)
+                    .font(.caption)
+                    .foregroundStyle(Color.lingoSubtle)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+
+    private func restoredText(_ plan: GrammarReadingPlan, step: Int) -> AttributedString {
+        var sentence = AttributedString()
+        for part in plan.parts(through: step) {
+            var text = AttributedString(part.text)
+            if part.isNew {
+                text.foregroundColor = Color.lingoAccentText
+                text.inlinePresentationIntent = .stronglyEmphasized
+            }
+            sentence.append(text)
+        }
+        return sentence
     }
 
     private var tenseVoiceView: some View {
@@ -357,71 +493,75 @@ public struct GrammarResultPanel: View {
     }
 
     private var knowledgeSection: some View {
-        HStack(alignment: .top, spacing: 16) {
-            VStack(alignment: .leading, spacing: 0) {
-                columnHead("link", "固定搭配")
-                ForEach(displayedLearningInsights.collocations) { collocation in
-                    grammarCollectable(
-                        LingobarCollectionFragment(
-                            title: collocation.phrase,
-                            note: "\(collocation.zh)\n\(collocation.note)\n\(collocation.example)",
-                            type: "短语",
-                            rows: [
-                                LingobarRow("释义", collocation.zh),
-                                LingobarRow("说明", collocation.note),
-                                LingobarRow("例句", collocation.example)
-                            ]
-                        )
-                    ) {
-                        GrammarCollocationCard(collocation: collocation)
-                    }
-                }
-
-                columnHead("book.closed", "常见词组")
-                    .padding(.top, 7)
-                GrammarWrapLayout(spacing: 7, rowSpacing: 7) {
-                    ForEach(displayedLearningInsights.phrases) { phrase in
+        GrammarColumns {
+            if !displayedLearningInsights.collocations.isEmpty || !displayedLearningInsights.phrases.isEmpty {
+                VStack(alignment: .leading, spacing: 0) {
+                    if !displayedLearningInsights.collocations.isEmpty { columnHead("link", "固定搭配") }
+                    ForEach(displayedLearningInsights.collocations) { collocation in
                         grammarCollectable(
                             LingobarCollectionFragment(
-                                title: phrase.en,
-                                note: phrase.zh,
+                                title: collocation.phrase,
+                                note: "\(collocation.zh)\n\(collocation.note)\n\(collocation.example)",
                                 type: "短语",
-                                rows: [LingobarRow("短语", phrase.en), LingobarRow("释义", phrase.zh)]
+                                rows: [
+                                    LingobarRow("释义", collocation.zh),
+                                    LingobarRow("说明", collocation.note),
+                                    LingobarRow("例句", collocation.example)
+                                ]
                             )
                         ) {
-                            VStack(alignment: .leading, spacing: 1) {
-                                Text(phrase.en)
-                                    .font(.system(size: 13))
-                                    .foregroundStyle(Color.lingoText)
-                                Text(phrase.zh)
-                                    .font(.system(size: 10.5))
-                                    .foregroundStyle(Color.lingoSubtle)
+                            GrammarCollocationCard(collocation: collocation, controls: readingControls?(collocation.phrase))
+                        }
+                    }
+
+                    if !displayedLearningInsights.phrases.isEmpty {
+                        columnHead("book.closed", "常见词组").padding(.top, 7)
+                    }
+                    GrammarWrapLayout(spacing: 7, rowSpacing: 7) {
+                        ForEach(displayedLearningInsights.phrases) { phrase in
+                            grammarCollectable(
+                                LingobarCollectionFragment(
+                                    title: phrase.en,
+                                    note: phrase.zh,
+                                    type: "短语",
+                                    rows: [LingobarRow("短语", phrase.en), LingobarRow("释义", phrase.zh)]
+                                )
+                            ) {
+                                VStack(alignment: .leading, spacing: 1) {
+                                    Text(phrase.en)
+                                        .font(.system(size: 13))
+                                        .foregroundStyle(Color.lingoText)
+                                    Text(phrase.zh)
+                                        .font(.system(size: 10.5))
+                                        .foregroundStyle(Color.lingoSubtle)
+                                }
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 6)
+                                .background(Color.lingoChip, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                             }
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 6)
-                            .background(Color.lingoChip, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                         }
                     }
                 }
+                .frame(maxWidth: .infinity, alignment: .topLeading)
             }
-            .frame(maxWidth: .infinity, alignment: .topLeading)
-
-            VStack(alignment: .leading, spacing: 0) {
-                columnHead("lightbulb", "语法点")
-                ForEach(displayedLearningInsights.grammarPoints) { point in
-                    grammarCollectable(
-                        LingobarCollectionFragment(
-                            title: point.title,
-                            note: point.body,
-                            type: "句型",
-                            rows: [LingobarRow(point.tag, point.body)]
-                        )
-                    ) {
-                        GrammarPointCard(point: point)
+            if !displayedLearningInsights.grammarPoints.isEmpty {
+                VStack(alignment: .leading, spacing: 0) {
+                    columnHead("lightbulb", "语法点")
+                    ForEach(displayedLearningInsights.grammarPoints) { point in
+                        grammarCollectable(
+                            LingobarCollectionFragment(
+                                title: point.title,
+                                note: point.body,
+                                type: "句型",
+                                rows: [LingobarRow(point.tag, point.body)]
+                            )
+                        ) {
+                            GrammarPointCard(point: point)
+                        }
                     }
                 }
+                .frame(maxWidth: .infinity, alignment: .topLeading)
             }
-            .frame(maxWidth: .infinity, alignment: .topLeading)
         }
         .padding(.horizontal, 20)
         .padding(.vertical, 16)
@@ -1101,25 +1241,25 @@ private struct GrammarOrderRow: View {
 
 private struct GrammarCollocationCard: View {
     var collocation: GrammarCollocation
+    var controls: AnyView?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            HStack(alignment: .center, spacing: 8) {
-                Text(collocation.phrase)
-                    .font(.system(size: 14, weight: .semibold, design: .monospaced))
-                    .foregroundStyle(Color.lingoAccentText)
-                Text(GrammarAbbreviationGlossary.displayText(for: collocation.pos))
-                    .font(.system(size: 10.5))
-                    .italic()
-                    .foregroundStyle(Color.lingoSubtle)
-                    .lineLimit(2)
-                    .fixedSize(horizontal: false, vertical: true)
-                Spacer(minLength: 6)
-                Image(systemName: "speaker.wave.2")
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(Color.lingoMuted)
-                    .frame(width: 24, height: 24)
-                    .background(Color.lingoChipHover, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+            HStack(spacing: 8) {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(collocation.phrase)
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(Color.lingoAccentText)
+                        .fixedSize(horizontal: false, vertical: true)
+                    if !collocation.pos.isEmpty {
+                        Text(GrammarAbbreviationGlossary.displayText(for: collocation.pos))
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(Color.lingoMuted)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                Spacer(minLength: 0)
+                controls
             }
 
             Text(collocation.zh)
@@ -1245,6 +1385,32 @@ private struct GrammarCollectableBlock<Content: View>: View {
     }
 }
 
+/// Keep long expressions intact when the user narrows the panel.
+private struct GrammarColumns: Layout {
+    private let gap: CGFloat = 16
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let width = proposal.width ?? 680
+        let sideBySide = subviews.count == 2 && width >= 600
+        let column = ProposedViewSize(width: sideBySide ? (width - gap) / 2 : width, height: nil)
+        let heights = subviews.map { $0.sizeThatFits(column).height }
+        let height = sideBySide ? heights.max() ?? 0 : heights.reduce(0, +) + CGFloat(max(heights.count - 1, 0)) * gap
+        return CGSize(width: width, height: height)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        let sideBySide = subviews.count == 2 && bounds.width >= 600
+        let width = sideBySide ? (bounds.width - gap) / 2 : bounds.width
+        let column = ProposedViewSize(width: width, height: nil)
+        var origin = bounds.origin
+        for view in subviews {
+            view.place(at: origin, anchor: .topLeading, proposal: column)
+            if sideBySide { origin.x += width + gap }
+            else { origin.y += view.sizeThatFits(column).height + gap }
+        }
+    }
+}
+
 private struct GrammarWrapLayout: Layout {
     var spacing: CGFloat = 6
     var rowSpacing: CGFloat = 6
@@ -1281,7 +1447,10 @@ private struct GrammarWrapLayout: Layout {
         var current = Row()
 
         for index in subviews.indices {
-            let size = subviews[index].sizeThatFits(.unspecified)
+            let ideal = subviews[index].sizeThatFits(.unspecified)
+            let size = ideal.width > maxWidth && maxWidth > 1
+                ? subviews[index].sizeThatFits(ProposedViewSize(width: maxWidth, height: nil))
+                : ideal
             let proposedWidth = current.items.isEmpty ? size.width : current.width + spacing + size.width
             if proposedWidth > maxWidth, !current.items.isEmpty {
                 rows.append(current)

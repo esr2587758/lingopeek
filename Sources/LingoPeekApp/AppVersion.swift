@@ -2,26 +2,21 @@ import Foundation
 
 enum AppVersion {
     static var displayString: String {
-        let version = bundleValue(for: "CFBundleShortVersionString")
-        let build = bundleValue(for: "CFBundleVersion")
-
-        switch (version.isEmpty, build.isEmpty) {
-        case (false, false):
-            if version == build {
-                return version
-            }
-            return "\(version) (build \(build))"
-        case (false, true):
-            return version
-        case (true, false):
-            return "build \(build)"
-        case (true, true):
-            return "开发版"
-        }
+        displayString(
+            version: Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String,
+            build: Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String,
+            isPreview: AppSettings.isLearningPreview
+        )
     }
 
-    private static func bundleValue(for key: String) -> String {
-        let rawValue = Bundle.main.object(forInfoDictionaryKey: key) as? String
-        return rawValue?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    static func displayString(version: String?, build: String?, isPreview: Bool) -> String {
+        var parts = isPreview ? ["离线预览"] : []
+        if let version = version?.trimmingCharacters(in: .whitespacesAndNewlines), !version.isEmpty {
+            parts.append("版本 \(version)")
+        }
+        if let build = build?.trimmingCharacters(in: .whitespacesAndNewlines), !build.isEmpty {
+            parts.append("构建号 \(build)")
+        }
+        return parts.isEmpty ? "开发版" : parts.joined(separator: " · ")
     }
 }

@@ -1,4 +1,12 @@
 import AppKit
+#if LINGOPEEK_APP_STORE
+// The App Store owns distribution and updates. Do not link to an external updater.
+@MainActor
+final class AppUpdater {
+    var checkForUpdatesAction: (() -> Void)? { nil }
+    func makeCheckForUpdatesMenuItem() -> NSMenuItem? { nil }
+}
+#else
 import Sparkle
 
 @MainActor
@@ -15,6 +23,11 @@ final class AppUpdater {
             updaterDelegate: nil,
             userDriverDelegate: nil
         )
+    }
+
+    var checkForUpdatesAction: (() -> Void)? {
+        guard let updaterController else { return nil }
+        return { updaterController.checkForUpdates(nil) }
     }
 
     func makeCheckForUpdatesMenuItem() -> NSMenuItem? {
@@ -40,3 +53,4 @@ final class AppUpdater {
         value?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
     }
 }
+#endif

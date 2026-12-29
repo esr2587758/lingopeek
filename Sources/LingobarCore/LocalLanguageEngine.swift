@@ -42,6 +42,17 @@ public struct LocalLanguageEngine: Sendable {
                 defaultCollectionTitle: "这些发现让人们开始质疑关于睡眠如何帮助巩固记忆的长期假设。",
                 learningInsights: Self.defaultLearningInsights
             )
+        case .nuance:
+            return LingobarResult(
+                title: action.title, shortcut: action.shortcut,
+                summary: "语感示例 · I wouldn’t count on it.  我看悬，最好别指望这件事。",
+                rows: [
+                    LingobarRow("语气", "说话人建议你另做打算，语气比直接说不可能更委婉。"),
+                    LingobarRow("换个场景", "I wouldn’t count on hearing back today.")
+                ],
+                sideTitle: "表达", chips: ["count on"], moreActionTitle: action.moreActionTitle,
+                defaultCollectionItem: DefaultCollectionItem(title: "count on", note: "指望，依靠", type: "短语")
+            )
         case .grammar:
             return LingobarResult(
                 title: "语法",

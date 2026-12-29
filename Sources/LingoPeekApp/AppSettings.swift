@@ -33,47 +33,22 @@ enum AppSettings {
 
     static let defaultModel = LingobarAIProvider.openAICompatible.defaultModel
     static let defaultBaseURL = LingobarAIProvider.openAICompatible.defaultBaseURLString
-    static let aiSendingDescription = "运行翻译等动作时发送原文。追问输入框会显示发送范围。"
-    static let localHistoryDescription = "完成语言动作后，原文和结果自动保存在本机历史中。"
-
-    static var aiProvider: LingobarAIProvider {
-        let rawValue = UserDefaults.standard.string(forKey: aiProviderKey) ?? ""
-        return LingobarAIProvider(rawValue: rawValue) ?? .openAICompatible
+    static let aiSendingDescription = "主动翻译或改写时会发送原文。追问可附带结果和对话记录，发送范围见输入框。"
+    static let localHistoryDescription = "可在「收藏」设置中管理自动记录和清空学习资料。"
+    private static let recordsHistoryKey = "Lingobar.settings.recordsHistory"
+    static var recordsHistory: Bool {
+        bool(forKey: recordsHistoryKey, defaultValue: !AppDistribution.isStore)
     }
 
-    static var model: String {
-        if isLearningPreview { return "learning-preview" }
-        let env = firstNonEmpty(
-            ProcessInfo.processInfo.environment["AI_MODEL"],
-            ProcessInfo.processInfo.environment["DEEPSEEK_MODEL"]
-        )
-        let stored = UserDefaults.standard.string(forKey: modelKey)
-        return firstNonEmpty(env, stored, defaultModel)
+    static func saveRecordsHistory(_ enabled: Bool) {
+        UserDefaults.standard.set(enabled, forKey: recordsHistoryKey)
+        postSettingsDidChange()
     }
 
-    static var baseURLString: String {
-        if isLearningPreview { return "https://learning-preview.invalid/v1" }
-        let env = firstNonEmpty(
-            ProcessInfo.processInfo.environment["AI_BASE_URL"],
-            ProcessInfo.processInfo.environment["DEEPSEEK_BASE_URL"]
-        )
-        let stored = UserDefaults.standard.string(forKey: baseURLKey)
-        return firstNonEmpty(env, stored, defaultBaseURL)
-    }
+    @MainActor
+    static var aiConfiguration: AIProviderConfiguration { AIServiceStore.shared.configuration }
 
-    static var apiToken: String {
-        if isLearningPreview { return "offline-preview" }
-        let env = firstNonEmpty(
-            ProcessInfo.processInfo.environment["AI_API_TOKEN"],
-            ProcessInfo.processInfo.environment["DEEPSEEK_API_KEY"]
-        )
-        return env.isEmpty && !usesIsolatedUITestData ? firstNonEmpty(LocalTokenStore.readToken()) : env
-    }
-
-    static var aiConfiguration: AIProviderConfiguration {
-        AIProviderConfiguration(apiToken: apiToken, baseURLString: baseURLString, model: model)
-    }
-
+    @MainActor
     static var setupGateStatus: SetupGateStatus {
         if uiTestBypassesSetupGate {
             return SetupGateStatus(
@@ -83,10 +58,11 @@ enum AppSettings {
         }
         return SetupGateStatus(
             aiAccessConfigured: aiConfiguration.isUsable,
-            accessibilityPermissionGranted: isAccessibilityPermissionGranted
+            accessibilityPermissionGranted: AppDistribution.isStore || isAccessibilityPermissionGranted
         )
     }
 
+    #if !LINGOPEEK_APP_STORE
     static var uiTestBypassesSetupGate: Bool {
         if isLearningPreview { return true }
         let environment = ProcessInfo.processInfo.environment
@@ -147,15 +123,29 @@ enum AppSettings {
         return NSPasteboard.withUniqueName()
     }()
 
+    #else
+    static let uiTestBypassesSetupGate = false
+    static let uiTestMetricsPath = ""
+    static let usesGrammarFixture = false
+    static let usesIsolatedUITestData = false
+    static let allowsDesktopInput = false
+    private static let uiTestDataDirectory: URL? = nil
+    @MainActor static let isolatedPasteboard: NSPasteboard? = nil
+
+    #endif
     @MainActor
     static var actionPasteboard: NSPasteboard {
         isolatedPasteboard ?? .general
     }
 
+    #if !LINGOPEEK_APP_STORE
     static var isLearningPreview: Bool {
         Bundle.main.object(forInfoDictionaryKey: "LingoPeekLearningPreview") as? Bool == true
     }
 
+    #else
+    static let isLearningPreview = false
+    #endif
     static var learningDataDirectory: URL {
         if let uiTestDataDirectory { return uiTestDataDirectory }
         let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
@@ -170,6 +160,7 @@ enum AppSettings {
         LingobarHistoryStore(fileURL: learningDataDirectory.appending(path: "history.json"))
     }
 
+    #if !LINGOPEEK_APP_STORE
     static var accessibilityRuntimeIdentityNote: String {
         let executablePath = Bundle.main.executableURL?.path ?? CommandLine.arguments.first ?? "unknown"
         let bundleID = Bundle.main.bundleIdentifier ?? "无 bundle id"
@@ -177,7 +168,7 @@ enum AppSettings {
             guard isUnstableLocalCodeSignature else {
                 return ""
             }
-            return "当前运行的是本地开发版 .app（未使用稳定 Developer ID/Team 签名）。macOS 辅助功能权限会绑定到当前签名身份；如果你重建或替换过 LingoPeek.app，请在系统设置中删除旧的 LingoPeek 条目，退出并重新打开当前 app 后再添加授权。当前 bundle：\(bundleID)，可执行文件：\(executablePath)"
+            return "未检测到 Developer ID/Team 签名标识。macOS 会根据应用签名识别辅助功能权限。如果更换应用后无法读取选区，请在系统设置中移除旧的 LingoPeek 条目，重新打开应用后再授权。当前应用标识为 \(bundleID)，运行路径为 \(executablePath)"
         }
         return "当前通过 SwiftPM/debug 可执行文件运行。macOS 辅助功能权限可能归属于 Terminal、Codex 或 .build 里的调试程序，不等同于系统设置中的 LingoPeek.app。当前 bundle：\(bundleID)，可执行文件：\(executablePath)"
     }
@@ -220,6 +211,10 @@ enum AppSettings {
         firstNonEmpty(ProcessInfo.processInfo.environment["LINGOPEEK_GRAMMAR_FIXTURE_ID"], "mockup")
     }
 
+    #else
+    static let accessibilityRuntimeIdentityNote = ""
+    static let grammarFixtureID = ""
+    #endif
     static var hotKey: LingobarHotKey {
         inputHotKey
     }
@@ -325,7 +320,7 @@ enum AppSettings {
     }
 
     static var autoReadClipboard: Bool {
-        allowsDesktopInput && bool(forKey: autoReadClipboardKey, defaultValue: false)
+        !AppDistribution.isStore && allowsDesktopInput && bool(forKey: autoReadClipboardKey, defaultValue: false)
     }
 
     static var actionOrder: [LanguageAction] {
@@ -365,16 +360,17 @@ enum AppSettings {
         )
     }
 
+    @MainActor
     static func makeSettingsSnapshot() -> LingobarSettingsSnapshot {
         LingobarSettingsSnapshot(
             launchAtLogin: launchAtLogin,
             showMenuBarIcon: showMenuBarIcon,
             appearanceScheme: appearanceScheme,
-            aiProvider: aiProvider,
-            model: model,
-            baseURLString: baseURLString,
-            apiToken: apiToken,
-            accessibilityPermissionGranted: isAccessibilityPermissionGranted,
+            aiProvider: AIServiceStore.shared.profile.provider,
+            model: aiConfiguration.model,
+            baseURLString: aiConfiguration.baseURLString,
+            apiToken: AIServiceStore.shared.hasActiveToken ? "configured" : "",
+            accessibilityPermissionGranted: AppDistribution.isStore || isAccessibilityPermissionGranted,
             triggerOnSelection: triggerOnSelection,
             showSelectionFloatButton: showSelectionFloatButton,
             inputHotKeyDisplay: [inputHotKey.displayString],
@@ -403,33 +399,6 @@ enum AppSettings {
 
     static func saveAppearanceScheme(_ scheme: LingobarAppearanceScheme) {
         UserDefaults.standard.set(scheme.rawValue, forKey: appearanceSchemeKey)
-        postSettingsDidChange()
-    }
-
-    static func saveAIProvider(_ provider: LingobarAIProvider) {
-        UserDefaults.standard.set(provider.rawValue, forKey: aiProviderKey)
-        postSettingsDidChange()
-    }
-
-    static func saveModel(_ model: String) {
-        UserDefaults.standard.set(model, forKey: modelKey)
-        postSettingsDidChange()
-    }
-
-    static func saveBaseURL(_ baseURL: String) {
-        UserDefaults.standard.set(baseURL, forKey: baseURLKey)
-        postSettingsDidChange()
-    }
-
-    static func saveAPIToken(_ token: String) {
-        guard !usesIsolatedUITestData else { return }
-        LocalTokenStore.saveToken(token)
-        postSettingsDidChange()
-    }
-
-    static func deleteAPIToken() {
-        guard !usesIsolatedUITestData else { return }
-        LocalTokenStore.deleteToken()
         postSettingsDidChange()
     }
 
@@ -557,21 +526,28 @@ enum AppSettings {
             selectionHotKeyModifiersKey
         ]
         keys.forEach { UserDefaults.standard.removeObject(forKey: $0) }
-        if !usesIsolatedUITestData { LocalTokenStore.deleteToken() }
     }
 
     static var isAccessibilityPermissionGranted: Bool {
-        AXIsProcessTrusted()
+        #if LINGOPEEK_APP_STORE
+        // No Accessibility permission is requested or required by this distribution.
+        return false
+        #else
+        return AXIsProcessTrusted()
+        #endif
     }
 
+    @MainActor
     static func makeAIClient() -> OpenAICompatibleClient? {
         let configuration = aiConfiguration
         guard configuration.isUsable else {
             return nil
         }
+        #if !LINGOPEEK_APP_STORE
         if isLearningPreview {
             return LearningSharedPreview.client(configuration: configuration)
         }
+        #endif
         return OpenAICompatibleClient(configuration: configuration)
     }
 
@@ -625,8 +601,19 @@ enum AppSettings {
 
     private static func normalizedCustomPromptActions(_ actions: [CustomPromptAction]) -> [CustomPromptAction] {
         var seenTitles: Set<String> = []
+        let existing = Set(actions.map { $0.title.trimmingCharacters(in: .whitespacesAndNewlines) })
         return actions.compactMap { action in
-            let title = action.title.trimmingCharacters(in: .whitespacesAndNewlines)
+            var title = action.title.trimmingCharacters(in: .whitespacesAndNewlines)
+            // Preserve pre-existing user prompts, their IDs and their shortcuts
+            // when a new built-in adopts the same display name.
+            if title == LanguageAction.nuance.title {
+                title = "我的语感"
+                var suffix = 2
+                while existing.contains(title) || seenTitles.contains(title) {
+                    title = "我的语感 \(suffix)"
+                    suffix += 1
+                }
+            }
             let prompt = action.promptTemplate.trimmingCharacters(in: .whitespacesAndNewlines)
             let titleKey = title.lowercased()
             guard !title.isEmpty,

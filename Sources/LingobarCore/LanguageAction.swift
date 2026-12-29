@@ -15,6 +15,7 @@ public enum LanguageAction: String, CaseIterable, Identifiable, Codable, Sendabl
     case examples
     case collect
     case pronounce
+    case nuance
 
     public static let selectionActions: [LanguageAction] = [
         .translate,
@@ -22,10 +23,11 @@ public enum LanguageAction: String, CaseIterable, Identifiable, Codable, Sendabl
         .rewrite,
         .examples,
         .collect,
-        .pronounce
+        .pronounce,
+        .nuance
     ]
 
-    private static let selectionShortcutKeySlots = ["1", "2", "3", "4", "5", "p"]
+    static let selectionShortcutKeySlots = ["1", "2", "3", "4", "5", "p", "6"]
 
     public static func defaultSelectionAction(for text: String) -> LanguageAction {
         containsChinese(in: text) ? .rewrite : .translate
@@ -46,7 +48,7 @@ public enum LanguageAction: String, CaseIterable, Identifiable, Codable, Sendabl
 
     public var isResultProducing: Bool {
         switch self {
-        case .translate, .grammar, .rewrite, .examples, .pronounce:
+        case .translate, .grammar, .rewrite, .examples, .pronounce, .nuance:
             true
         case .copy, .collect:
             false
@@ -62,6 +64,7 @@ public enum LanguageAction: String, CaseIterable, Identifiable, Codable, Sendabl
         case .examples: "例句"
         case .collect: "保存"
         case .pronounce: "发音"
+        case .nuance: "语感"
         }
     }
 
@@ -74,6 +77,7 @@ public enum LanguageAction: String, CaseIterable, Identifiable, Codable, Sendabl
         case .examples: "quote.opening"
         case .collect: "bookmark"
         case .pronounce: "speaker.wave.2"
+        case .nuance: "text.bubble"
         }
     }
 
@@ -155,6 +159,7 @@ public enum LanguageAction: String, CaseIterable, Identifiable, Codable, Sendabl
         case .rewrite: "更多版本"
         case .examples: "更多例句"
         case .pronounce: "慢速播放"
+        case .nuance: "换个场景"
         case .copy, .collect: ""
         }
     }
@@ -252,7 +257,7 @@ public struct LingobarActionDescriptor: Identifiable, Equatable, Sendable {
 }
 
 public enum LingobarActionCatalog {
-    private static let shortcutKeySlots = ["1", "2", "3", "4", "5", "p"]
+    private static let shortcutKeySlots = LanguageAction.selectionShortcutKeySlots
 
     public static func descriptors(
         customPromptActions: [CustomPromptAction],

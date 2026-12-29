@@ -2,7 +2,7 @@ import Foundation
 
 public struct ReviewCard: Codable, Identifiable, Equatable, Sendable {
     public let id: UUID
-    public let material: ReviewMaterial
+    public internal(set) var material: ReviewMaterial
     public let enqueuedAt: Date
     public internal(set) var dueDay: ReviewDay
     public internal(set) var intervalDays: Int
@@ -10,6 +10,19 @@ public struct ReviewCard: Codable, Identifiable, Equatable, Sendable {
     public internal(set) var isPaused: Bool
 
     public var attempt: ReviewAttempt { ReviewAttempt(cardID: id, revision: revision) }
+
+    /// Show later encounters without writing a new copy of a source, changing
+    /// the stored attempt, or resetting the learner's review schedule.
+    public func includingLiveContexts(_ contexts: [ReviewContext]) -> ReviewCard {
+        guard !contexts.isEmpty else { return self }
+        var copy = self
+        copy.material = ReviewMaterial(
+            source: material.source, expression: material.expression, expressionKey: material.expressionKey,
+            originalSentence: material.originalSentence, meaning: material.meaning,
+            contexts: material.contexts + contexts, dependencies: material.dependencies
+        )
+        return copy
+    }
 }
 
 public struct ReviewAttempt: Codable, Hashable, Sendable {
@@ -53,9 +66,12 @@ public struct ReviewSnapshot: Codable, Equatable, Sendable {
     }
 
     public func card(for material: ReviewMaterial) -> ReviewCard? {
-        cards.first {
+        if let exact = cards.first(where: {
             $0.material.source == material.source || $0.material.expressionKey == material.expressionKey
-        }
+        }) { return exact }
+        // Keep existing cards and their schedules intact when opening older libraries.
+        let family = CorpusExpression.familyKey(for: material.expressionKey)
+        return cards.first { CorpusExpression.familyKey(for: $0.material.expressionKey) == family }
     }
 }
 
@@ -63,6 +79,7 @@ public enum ReviewStoreError: Error, Equatable {
     case emptyExpression
     case staleAttempt
     case unsupportedVersion
+    case linkedExpressionChanged
 }
 
 public final class ReviewStore: Sendable {
@@ -113,6 +130,63 @@ public final class ReviewStore: Sendable {
         try update { snapshot in
             guard let index = snapshot.cards.firstIndex(where: { $0.id == cardID }) else { return }
             snapshot.cards[index].isPaused = paused
+        }
+    }
+
+    /// A correction updates only the content supplied by this collection item.
+    /// Preserve the card, completed attempts, due day, interval and pause state.
+    public func correctCollectionItem(_ phrase: SavedPhrase, collection: [SavedPhrase]) throws -> ReviewSnapshot {
+        let source = ReviewSourceKey(kind: .collection, id: phrase.id)
+        let meaning = CorpusExpression.studyMeaning(phrase.note, for: phrase.title) ?? ""
+        let sentence = phrase.sourceText == phrase.title ? "" : phrase.sourceText
+        let key = CorpusExpression.familyKey(for: phrase.title)
+        // A corpus context may have combined two notes with the same original
+        // sentence. Keep the other note attached to its own source when they split.
+        func otherContexts(_ sources: [ReviewSourceKey]) -> [ReviewContext] {
+            sources.filter { $0 != source && $0.kind == .collection }.compactMap { other in
+                guard let item = collection.first(where: { $0.id == other.id }) else { return nil }
+                return ReviewContext(
+                    sentence: item.sourceText == item.title ? "" : item.sourceText,
+                    meaning: CorpusExpression.studyMeaning(item.note, for: item.title) ?? "",
+                    sources: [other]
+                )
+            }
+        }
+        return try update { snapshot in
+            if snapshot.events.contains(where: { $0.sourceKeys.contains(source) && CorpusExpression.familyKey(for: $0.expressionKey) != key }) {
+                throw ReviewStoreError.linkedExpressionChanged
+            }
+            for index in snapshot.cards.indices {
+                let current = snapshot.cards[index].material
+                guard current.sourceKeys.contains(source) else { continue }
+                guard CorpusExpression.familyKey(for: current.expressionKey) == key else {
+                    throw ReviewStoreError.linkedExpressionChanged
+                }
+                let primary = current.source == source || current.dependencies.contains(source)
+                let split = current.dependencies.contains(source) && sentence != current.originalSentence
+                var contexts = split ? otherContexts(current.dependencies) : []
+                for context in current.contexts {
+                    guard context.sources.contains(source) else {
+                        contexts.append(context)
+                        continue
+                    }
+                    let changed = context.sentence != sentence
+                    contexts.append(ReviewContext(
+                        sentence: sentence, meaning: meaning, sources: changed ? [source] : context.sources
+                    ))
+                    if changed { contexts += otherContexts(context.sources) }
+                }
+                let corrected = ReviewMaterial(
+                    source: current.source, expression: current.expression, expressionKey: current.expressionKey,
+                    originalSentence: primary ? sentence : current.originalSentence,
+                    meaning: primary ? meaning : current.meaning,
+                    contexts: contexts, dependencies: split ? [source] : current.dependencies
+                )
+                if current != corrected {
+                    snapshot.cards[index].material = corrected
+                    snapshot.cards[index].revision += 1
+                }
+            }
         }
     }
 
@@ -192,11 +266,11 @@ public final class ReviewStore: Sendable {
         }
     }
 
-    private func update(_ mutate: (inout ReviewSnapshot) -> Void) throws -> ReviewSnapshot {
+    private func update(_ mutate: (inout ReviewSnapshot) throws -> Void) throws -> ReviewSnapshot {
         try Self.lock.withLock {
             let current = try read()
             var updated = current
-            mutate(&updated)
+            try mutate(&updated)
             if updated != current { try write(updated) }
             return updated
         }

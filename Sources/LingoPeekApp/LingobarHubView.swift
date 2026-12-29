@@ -32,7 +32,7 @@ enum LingobarHubSection: String, CaseIterable, Identifiable {
         case .corpus: "词与原句"
         case .collection: "保存的表达"
         case .history: "近期处理"
-        case .settings: "偏好与权限"
+        case .settings: AppDistribution.isStore ? "偏好与隐私" : "偏好与权限"
         }
     }
 
@@ -50,6 +50,39 @@ enum LingobarHubSection: String, CaseIterable, Identifiable {
 
 @MainActor
 final class LingobarHubState: ObservableObject {
+    struct Deletion {
+        let item: LingobarHubLibraryItem
+        let cardCount: Int
+        let eventCount: Int
+
+        var title: String { item.kind == .history ? "删除这条历史？" : "删除这条收藏？" }
+        var message: String {
+            let sample = item.title.prefix(60) + (item.title.count > 60 ? "…" : "")
+            var lines = ["「\(sample)」"]
+            if cardCount > 0 || eventCount > 0 {
+                let impact = [
+                    cardCount > 0 ? "\(cardCount) 张复习卡" : nil,
+                    eventCount > 0 ? "\(eventCount) 次自评" : nil
+                ].compactMap { $0 }.joined(separator: "和")
+                lines.append("同时删除使用这条资料的\(impact)，包括关联的其他语境。")
+            }
+            lines.append(item.kind == .history ? "收藏的原文仍会保留。此操作无法撤销。" : "历史记录仍会保留。此操作无法撤销。")
+            return lines.joined(separator: "\n")
+        }
+    }
+
+    @Published var pendingDeletion: Deletion?
+    @Published var entryDraft: StudyEntryDraft?
+    @Published private(set) var retainedDraft: StudyEntryDraft?
+    @Published private(set) var starterIndex = 0
+    @Published private(set) var lessonTrack: StarterLesson.Track = .everyday
+    var currentLesson: StarterLesson { lessonTrack.lessons[starterIndex] }
+
+    func chooseLessons(_ track: StarterLesson.Track) {
+        guard track != lessonTrack else { return }
+        starterIndex = 0
+        lessonTrack = track
+    }
     @Published var selectedSection: LingobarHubSection = .home {
         didSet {
             if selectedSection != oldValue {
@@ -69,13 +102,96 @@ final class LingobarHubState: ObservableObject {
     @Published var collectionFilter = LingobarHubItemFilter.all
     @Published var selectedSettingsSectionID: LingobarSettingsSectionID = LingobarHubState.initialSettingsSectionID()
     @Published var settings = AppSettings.makeSettingsSnapshot()
-    @Published var tokenDraft = ""
-    @Published var revealToken = false
+    @Published var recordsHistory = AppSettings.recordsHistory
     @Published var toastMessage: String?
 
     let learning: LearningSharedData
     var onDeleteLearningContent: ((String?) -> Void)?
+    var onCheckForUpdates: (() -> Void)?
+    var onLanguageAction: ((String, LanguageAction) -> Void)?
+
+    var serviceHost: String {
+        AIProviderConfiguration.baseURL(from: settings.baseURLString)?.host ?? ""
+    }
+
+    var canRequestLanguageAction: Bool {
+        onLanguageAction != nil && settings.setupGateStatus.aiAccessConfigured && !AppSettings.isLearningPreview
+    }
+
+    @discardableResult
+    func beginEntry(_ selection: String = "") -> Bool {
+        guard entryDraft == nil, pendingDeletion == nil else { return false }
+        if let draft = retainedDraft {
+            guard selection.isEmpty else { return false }
+            entryDraft = draft
+            retainedDraft = nil
+        } else {
+            entryDraft = StudyEntryDraft(selection: selection)
+        }
+        return true
+    }
+
+    func editManualEntry(_ item: LingobarHubLibraryItem) {
+        guard entryDraft == nil, pendingDeletion == nil, item.isManualEntry else { return }
+        guard retainedDraft == nil else {
+            flash("请先点「继续编辑」，保存或取消上次的草稿。")
+            return
+        }
+        let source = ReviewSourceKey(kind: .collection, id: item.id)
+        let linked = learning.review.cards.contains { $0.material.sourceKeys.contains(source) } ||
+            learning.review.events.contains { $0.sourceKeys.contains(source) }
+        entryDraft = StudyEntryDraft(editing: item, fixedExpression: linked)
+    }
+
+    @discardableResult
+    func collect(_ draft: StudyEntryDraft) -> Bool {
+        guard draft.canCollect, entryDraft?.id == draft.id else { return false }
+        do {
+            let saved: SavedPhrase
+            if let id = draft.editingID {
+                let current = try learning.phrases.load()
+                guard let index = current.firstIndex(where: { $0.id == id }),
+                      current[index].sourceAppName == "手动添加", current[index].sourceActionTitle == "手动"
+                else { return false }
+                var edited = draft.phrase
+                edited.id = id
+                edited.createdAt = current[index].createdAt
+                guard !current.contains(where: {
+                    $0.id != id && $0.title == edited.title && $0.sourceText == edited.sourceText && $0.note == edited.note
+                }) else { return false }
+                var replacement = current
+                replacement[index] = edited
+                try learning.correct(edited, replacing: replacement)
+                saved = edited
+                refreshLibrary()
+            } else {
+                saved = try saveIfNeeded(draft.phrase)
+            }
+            entryDraft = nil
+            browseCollection(saved.id)
+            return true
+        } catch {
+            return false
+        }
+    }
+
+    func requestAction(_ action: LanguageAction, for draft: StudyEntryDraft) {
+        guard draft.id == entryDraft?.id, canRequestLanguageAction, !draft.textForAI.isEmpty,
+              draft.textForAI.count <= 2_000, action.isAvailable(for: draft.textForAI),
+              [.nuance, .grammar, .translate, .rewrite].contains(action) else { return }
+        // Restoring a draft should not silently opt the next request into
+        // including a sentence when both fields are present.
+        var retained = draft
+        retained.useOriginalForAI = false
+        retainedDraft = retained
+        entryDraft = nil
+        flash("草稿已保留，可继续编辑")
+        onLanguageAction?(draft.textForAI, action)
+    }
     private var toastToken = UUID()
+    private var libraryRevision: [LearningSharedData.Revision?]?
+    private var cachedDashboard: (review: ReviewSnapshot, day: Date, dashboard: GrowthDashboard)?
+    var isVisible = true
 
     init(learning: LearningSharedData = LearningSharedData()) {
         self.learning = learning
@@ -83,12 +199,23 @@ final class LingobarHubState: ObservableObject {
     }
 
     var growthDashboard: GrowthDashboard {
-        learning.dashboard(corpus: corpus, lookups: lookups, collection: collectionItems, history: historyItems)
+        let today = Calendar.current.startOfDay(for: .now)
+        let review = learning.review.snapshot
+        if let cachedDashboard, cachedDashboard.day == today, cachedDashboard.review == review {
+            return cachedDashboard.dashboard
+        }
+        let dashboard = learning.dashboard(corpus: corpus, lookups: lookups, collection: collectionItems, history: historyItems)
+        cachedDashboard = (review, today, dashboard)
+        return dashboard
     }
 
     private static func initialSettingsSectionID() -> LingobarSettingsSectionID {
+        #if LINGOPEEK_APP_STORE
+        return .general
+        #else
         let rawValue = ProcessInfo.processInfo.environment["LINGOPEEK_OPEN_HUB_SETTINGS_SECTION"] ?? ""
         return LingobarSettingsSectionID(rawValue: rawValue) ?? .general
+        #endif
     }
 
     var selectedItem: LingobarHubLibraryItem? {
@@ -108,32 +235,6 @@ final class LingobarHubState: ObservableObject {
         filterOptions(for: collectionItems)
     }
 
-    var trimmedTokenDraft: String {
-        tokenDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-    }
-
-    var hasPendingTokenDraft: Bool {
-        !trimmedTokenDraft.isEmpty
-    }
-
-    var isSavedTokenConfigured: Bool {
-        !settings.apiToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-    }
-
-    var tokenFieldPlaceholder: String {
-        isSavedTokenConfigured ? "已配置，输入新 API Key 可替换" : "sk-..."
-    }
-
-    var tokenStatusTitle: String {
-        if hasPendingTokenDraft && isSavedTokenConfigured {
-            return "待替换"
-        }
-        if hasPendingTokenDraft {
-            return "待保存"
-        }
-        return isSavedTokenConfigured ? "已配置" : "未配置"
-    }
-
     func refresh() {
         refreshLibrary()
         refreshSettings()
@@ -141,15 +242,20 @@ final class LingobarHubState: ObservableObject {
 
     func refreshLibrary() {
         do {
+            let revision = try? learning.libraryRevision()
+            if let revision, revision == libraryRevision { return }
             let phrases = try learning.phrases.load()
             let records = try learning.history.load()
+            let loadedLookups = try learning.lookups.load()
+            cachedDashboard = nil
             collectionItems = LingobarHubLibrary.collectionItems(from: phrases)
                 .sorted { $0.createdAt > $1.createdAt }
             historyItems = LingobarHubLibrary.historyItems(from: records)
                 .sorted { $0.updatedAt > $1.updatedAt }
-            let loadedLookups = (try? learning.lookups.load()) ?? []
             if lookups != loadedLookups { lookups = loadedLookups }
             corpus = CorpusIndex(history: records, collection: phrases, lookups: loadedLookups)
+            learning.updatePracticeContexts(from: corpus)
+            libraryRevision = revision
             if selectedCollectionID == nil || !collectionItems.contains(where: { $0.id == selectedCollectionID }) {
                 selectedCollectionID = collectionItems.first?.id
             }
@@ -157,12 +263,15 @@ final class LingobarHubState: ObservableObject {
                 selectedHistoryID = historyItems.first?.id
             }
         } catch {
-            flash("读取资料失败")
+            libraryRevision = nil
+            flash("部分资料暂时无法读取，请检查本机资料后重试")
         }
     }
 
     func refreshSettings() {
-        settings = AppSettings.makeSettingsSnapshot()
+        let updated = AppSettings.makeSettingsSnapshot()
+        if updated != settings { settings = updated }
+        if recordsHistory != AppSettings.recordsHistory { recordsHistory = AppSettings.recordsHistory }
     }
 
     func select(_ item: LingobarHubLibraryItem) {
@@ -181,19 +290,35 @@ final class LingobarHubState: ObservableObject {
         flash("已复制")
     }
 
+    func requestDeletion(_ item: LingobarHubLibraryItem) {
+        let source = ReviewSourceKey(kind: item.kind == .history ? .history : .collection, id: item.id)
+        pendingDeletion = Deletion(
+            item: item,
+            cardCount: learning.review.cards.filter { $0.material.sourceKeys.contains(source) }.count,
+            eventCount: learning.review.events.filter { $0.sourceKeys.contains(source) }.count
+        )
+    }
+
     func delete(_ item: LingobarHubLibraryItem) {
+        pendingDeletion = nil
         do {
             try learning.delete(item)
+            if retainedDraft?.editingID == item.id { retainedDraft = nil }
             onDeleteLearningContent?(item.sourceText)
             refreshLibrary()
             flash("已删除")
+        } catch LearningSharedDeletionError.restoreFailed {
+            refreshLibrary()
+            flash("有资料未能恢复，请检查本机存储空间和权限")
         } catch {
             refreshLibrary()
-            flash("删除失败")
+            flash("未能完成删除，请检查本地资料后重试")
         }
     }
 
     func clearLearningData() {
+        retainedDraft = nil
+        entryDraft = nil
         do {
             try learning.clear()
             onDeleteLearningContent?(nil)
@@ -211,9 +336,88 @@ final class LingobarHubState: ObservableObject {
         selectedSection = .corpus
     }
 
+    func showSettings(_ section: LingobarSettingsSectionID) {
+        selectedSettingsSectionID = section
+        selectedSection = .settings
+    }
+
+    func browseCollection(_ id: UUID? = nil) {
+        collectionQuery = ""
+        collectionFilter = .all
+        selectedCollectionID = id ?? collectionItems.first?.id
+        selectedSection = .collection
+    }
+
+    var materialsSection: LingobarHubSection {
+        if !corpus.entries.isEmpty { return .corpus }
+        return collectionItems.isEmpty ? .home : .collection
+    }
+
+    func browseMaterials() {
+        switch materialsSection {
+        case .corpus: showCorpus(nil)
+        case .collection: browseCollection()
+        default: selectedSection = .home
+        }
+    }
+
+    private func saveIfNeeded(_ phrase: SavedPhrase) throws -> SavedPhrase {
+        var phrases = try learning.phrases.load()
+        if let existing = phrases.first(where: {
+            $0.title == phrase.title && $0.note == phrase.note &&
+                $0.sourceText == phrase.sourceText && $0.sourceAppName == phrase.sourceAppName
+        }) {
+            refreshLibrary()
+            return existing
+        }
+        phrases.insert(phrase, at: 0)
+        try learning.phrases.save(phrases)
+        refreshLibrary()
+        return phrase
+    }
+
+    func collectStarterPhrase(_ lesson: StarterLesson = .first) {
+        do {
+            let phrase = try saveIfNeeded(lesson.phrase())
+            browseCollection(phrase.id)
+            if let index = lessonTrack.lessons.firstIndex(of: lesson) {
+                starterIndex = index
+                nextLesson(preferUnsaved: true)
+            }
+        } catch {
+            flash("收藏失败，请重试")
+        }
+    }
+
+    func nextLesson(preferUnsaved: Bool = false) {
+        let lessons = lessonTrack.lessons
+        if !preferUnsaved {
+            starterIndex = (starterIndex + 1) % lessons.count
+            return
+        }
+        let saved = Set(collectionItems.filter { $0.source == currentLesson.source }.map(\.sourceText))
+        for step in 1...lessons.count {
+            let index = (starterIndex + step) % lessons.count
+            if !saved.contains(lessons[index].sentence) {
+                starterIndex = index
+                return
+            }
+        }
+        starterIndex = 0
+    }
+
     func startReview() {
         selectedSection = .review
         learning.review.startPractice()
+    }
+
+    func openQueuedCard(_ card: ReviewCard) {
+        if learning.review.isDue(card) {
+            startReview()
+        } else {
+            if learning.review.phase != .queue { learning.review.endPractice() }
+            selectedSection = .review
+        }
     }
 
     func openGrowthSource(_ source: GrowthSource) {
@@ -221,10 +425,7 @@ final class LingobarHubState: ObservableObject {
         case .corpus:
             showCorpus(source.id.recordID)
         case .collection:
-            collectionQuery = ""
-            collectionFilter = .all
-            selectedCollectionID = source.id.recordID
-            selectedSection = .collection
+            browseCollection(source.id.recordID)
         case .history:
             selectedHistoryID = source.id.recordID
             selectedSection = .history
@@ -233,9 +434,12 @@ final class LingobarHubState: ObservableObject {
 
     func addCorpusToReview(_ entry: CorpusEntry, _ context: CorpusContext?) {
         let material = learning.material(for: entry, selected: context)
-        let queued = learning.review.snapshot.card(for: material) != nil
+        if let card = learning.review.snapshot.card(for: material) {
+            flash(card.isPaused ? "此卡已暂停，可在「复习」中恢复" : "此表达已在复习队列")
+            return
+        }
         if learning.review.enqueue(material) {
-            flash(queued ? "此表达已在复习队列" : "已加入复习")
+            flash("已加入复习")
         } else {
             flash("加入复习失败，可重试")
         }
@@ -252,12 +456,6 @@ final class LingobarHubState: ObservableObject {
         }
     }
 
-    func saveLaunchAtLogin(_ value: Bool) {
-        settings.launchAtLogin = value
-        AppSettings.saveLaunchAtLogin(value)
-        refreshSettings()
-    }
-
     func saveShowMenuBarIcon(_ value: Bool) {
         settings.showMenuBarIcon = value
         AppSettings.saveShowMenuBarIcon(value)
@@ -268,43 +466,6 @@ final class LingobarHubState: ObservableObject {
         settings.appearanceScheme = scheme
         AppSettings.saveAppearanceScheme(scheme)
         refreshSettings()
-    }
-
-    func saveAIProvider(_ provider: LingobarAIProvider) {
-        settings.selectAIProvider(provider)
-        AppSettings.saveAIProvider(provider)
-        AppSettings.saveModel(settings.model)
-        AppSettings.saveBaseURL(settings.baseURLString)
-        refreshSettings()
-    }
-
-    func saveModel(_ model: String) {
-        settings.model = model.trimmingCharacters(in: .whitespacesAndNewlines)
-        AppSettings.saveModel(settings.model)
-        refreshSettings()
-    }
-
-    func saveBaseURL(_ baseURL: String) {
-        settings.baseURLString = baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
-        AppSettings.saveBaseURL(settings.baseURLString)
-        refreshSettings()
-    }
-
-    func saveTokenDraft() {
-        guard hasPendingTokenDraft else {
-            return
-        }
-        AppSettings.saveAPIToken(trimmedTokenDraft)
-        tokenDraft = ""
-        refreshSettings()
-        flash("API Key 已保存")
-    }
-
-    func clearToken() {
-        AppSettings.deleteAPIToken()
-        tokenDraft = ""
-        refreshSettings()
-        flash("API Key 已清除")
     }
 
     func saveTriggerOnSelection(_ value: Bool) {
@@ -435,15 +596,20 @@ final class LingobarHubState: ObservableObject {
         query: String
     ) -> [LingobarHubLibraryItem] {
         let normalizedQuery = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let family = normalizedQuery.contains(" ") ? CorpusExpression.familyKey(for: normalizedQuery) : nil
         return items.filter { item in
             let matchesFilter = filter.matches(item)
             guard matchesFilter, !normalizedQuery.isEmpty else {
                 return matchesFilter
             }
+            if let family, item.kind == .collection, CorpusExpression.familyKey(for: item.title) == family {
+                return true
+            }
             return [
                 item.title,
                 item.visibleText,
                 item.note,
+                item.sourceText,
                 item.itemType,
                 item.source,
                 item.actionTitle
@@ -507,15 +673,12 @@ struct LingobarHubView: View {
     var onRelaunch: (LingobarHubLibraryItem) -> Void
     var onPreviewSelection: ((String) -> Void)?
 
-    @Environment(\.colorScheme) private var scheme
-
     private let sidebarWidth: CGFloat = 188
     private let detailWidth: CGFloat = 320
     private let libraryRefreshTimer = Timer.publish(every: 5, on: .main, in: .common).autoconnect()
     private let permissionRefreshTimer = Timer.publish(every: 1, on: .main, in: .common).autoconnect()
 
     var body: some View {
-        let readingPalette = state.selectedSection == .corpus ? HubReadingPalette(scheme: scheme) : nil
         let windowShape = RoundedRectangle(cornerRadius: 18, style: .continuous)
         return ZStack(alignment: .topTrailing) {
             HStack(spacing: 0) {
@@ -525,24 +688,21 @@ struct LingobarHubView: View {
                     historyCount: state.historyItems.count,
                     reviewCount: state.learning.review.dueCount,
                     isSetupReady: onPreviewSelection != nil || state.settings.settingsSetupGate.isReady,
-                    onClose: onClose,
-                    readingPalette: readingPalette
+                    onClose: onClose
                 )
-                .frame(width: readingPalette == nil ? sidebarWidth : sidebarWidth + 10)
-                .padding(.top, 10)
-                .padding(.bottom, 10)
-                .padding(.leading, readingPalette == nil ? 10 : 0)
+                .frame(width: sidebarWidth)
+                .id(state.settings.appearanceScheme)
 
                 Rectangle()
-                    .fill(readingPalette?.line ?? HubColor.hairline)
+                    .fill(HubColor.hairline)
                     .frame(width: 1)
-                    .padding(.vertical, readingPalette == nil ? 20 : 0)
+                    .padding(.vertical, 10)
                     .accessibilityHidden(true)
 
                 content
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .padding(readingPalette == nil ? [.top, .bottom, .trailing] : [], 10)
             }
+            .padding(10)
 
             if let toastMessage = state.toastMessage {
                 Text(toastMessage)
@@ -561,24 +721,51 @@ struct LingobarHubView: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(readingPalette?.sidebar ?? HubColor.window)
+        .background(HubColor.window)
+        .tint(state.settings.appearanceScheme.highlight)
+        .environment(\.colorScheme, .dark)
+        .sheet(item: $state.entryDraft) { draft in
+            StudyEntrySheet(state: state, draft: draft)
+        }
+        .alert(
+            state.pendingDeletion?.title ?? "删除资料？",
+            isPresented: Binding(
+                get: { state.pendingDeletion != nil },
+                set: { if !$0 { state.pendingDeletion = nil } }
+            ),
+            presenting: state.pendingDeletion
+        ) { deletion in
+            Button("取消", role: .cancel) {}
+            Button("删除", role: .destructive) { state.delete(deletion.item) }
+        } message: { deletion in
+            Text(deletion.message)
+        }
         .clipShape(windowShape)
         .overlay {
             windowShape
-                .strokeBorder(readingPalette?.line ?? HubColor.hairline)
+                .strokeBorder(HubColor.hairline)
                 .allowsHitTesting(false)
         }
         .onAppear {
             state.refresh()
         }
+        .onReceive(NotificationCenter.default.publisher(for: AppSettings.settingsDidChangeNotification)) { _ in
+            state.refreshSettings()
+        }
         .onReceive(libraryRefreshTimer) { _ in
+            guard state.isVisible, state.selectedSection != .settings, state.entryDraft == nil else { return }
             state.refreshLibrary()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .NSCalendarDayChanged)) { _ in
+            if state.selectedSection != .review && state.learning.review.errorMessage == nil {
+                state.learning.review.reload()
+            }
         }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             state.refreshSettings()
         }
         .onReceive(permissionRefreshTimer) { _ in
-            guard state.selectedSection == .settings,
+            guard !AppDistribution.isStore, state.selectedSection == .settings,
                   state.selectedSettingsSectionID == .permissions else {
                 return
             }
@@ -591,6 +778,7 @@ struct LingobarHubView: View {
         switch state.selectedSection {
         case .home:
             VStack(spacing: 0) {
+                #if !LINGOPEEK_APP_STORE
                 if let onPreviewSelection {
                     HStack {
                         Text("离线预览")
@@ -610,47 +798,83 @@ struct LingobarHubView: View {
                     .padding(.horizontal, 20)
                     .padding(.top, 12)
                 }
+                #endif
                 GrowthHomeView(
+                    state: state,
                     dashboard: state.growthDashboard,
-                    onStartReview: state.startReview,
-                    onOpenSource: state.openGrowthSource,
-                    onBrowseCollection: { state.selectedSection = .collection },
-                    onBrowseCorpus: { state.showCorpus(nil) }
+                    isPreview: onPreviewSelection != nil
                 )
             }
         case .review:
-            ReviewView(model: state.learning.review)
-                .environment(\.colorScheme, .dark)
+            ReviewView(
+                model: state.learning.review,
+                collection: state.collectionItems,
+                onBrowseMaterials: state.browseMaterials,
+                browseTitle: state.materialsSection == .home ? "去练例句" : "前往\(state.materialsSection.title)",
+                browseHint: state.materialsSection == .home
+                    ? "在学习首页试读一条例句。收藏后点「加入复习」，就能在这里练习。"
+                    : "在「\(state.materialsSection.title)」里选一个想记住的表达，点击「加入复习」。",
+                onReturnHome: { state.selectedSection = .home }
+            )
         case .corpus:
             CorpusView(
                 index: state.corpus,
                 selectedEntryID: state.selectedCorpusID,
                 onRevisit: revisit,
-                onAddToReview: state.addCorpusToReview
+                reviewButton: { entry, context in
+                    ReviewEnqueueButton(
+                        model: state.learning.review,
+                        material: state.learning.material(for: entry, selected: context),
+                        identifier: "corpus.addToReview",
+                        onEnqueue: { state.addCorpusToReview(entry, context) },
+                        onViewQueue: state.openQueuedCard,
+                        compact: true
+                    )
+                }
             )
         case .collection:
             LibraryPane(
                 title: "收藏",
-                subtitle: "把常用表达沉淀成可复用素材。",
+                subtitle: "选一个表达加入复习。",
                 query: $state.collectionQuery,
                 selectedFilter: $state.collectionFilter,
                 filters: state.collectionTypeOptions,
                 items: state.filteredCollectionItems,
                 selectedID: state.selectedCollectionID,
-                emptyTitle: "还没有收藏",
-                emptySubtitle: "在 Lingobar 里点收藏后会出现在这里。",
+                emptyTitle: state.collectionItems.isEmpty ? "还没有收藏" : "没有匹配的收藏",
+                emptySubtitle: state.collectionItems.isEmpty
+                    ? "手动添加一个表达，或在学习首页试读例句。"
+                    : "试试其他关键词，或清除筛选条件。",
+                onBrowseExample: state.collectionItems.isEmpty ? { state.selectedSection = .home } : nil,
                 detailWidth: detailWidth,
                 onSelect: state.select,
                 onCopy: state.copy,
-                onDelete: state.delete,
-                onRelaunch: onRelaunch,
+                onDelete: state.requestDeletion,
+                onRelaunch: { item in
+                    if item.isManualEntry { state.editManualEntry(item) }
+                    else { onRelaunch(item) }
+                },
                 onCollect: nil,
                 reviewButton: { item in
                     ReviewEnqueueButton(
                         model: state.learning.review,
-                        material: state.learning.material(for: item, in: state.corpus)
+                        material: state.learning.material(for: item, in: state.corpus),
+                        onViewQueue: state.openQueuedCard
                     )
-                }
+                },
+                trailingToolbar: AnyView(
+                    Button { state.beginEntry() } label: {
+                        if state.retainedDraft != nil {
+                            Text("继续编辑")
+                        } else {
+                            Image(systemName: "plus").frame(width: 16, height: 16)
+                        }
+                    }
+                    .buttonStyle(HubSecondaryButtonStyle())
+                    .help(state.retainedDraft == nil ? "添加表达" : "继续编辑")
+                    .accessibilityLabel(state.retainedDraft == nil ? "添加表达" : "继续编辑")
+                    .accessibilityIdentifier("collection.add")
+                )
             )
         case .history:
             HubHistoryPane(
@@ -660,7 +884,7 @@ struct LingobarHubView: View {
                 onCopy: state.copy,
                 onOpen: onRelaunch,
                 onSave: state.saveHistoryItem,
-                onDelete: state.delete
+                onDelete: state.requestDeletion
             )
         case .settings:
             HubSettingsPane(
@@ -694,13 +918,12 @@ private struct HubSidebar: View {
     var reviewCount: Int
     var isSetupReady: Bool
     var onClose: () -> Void
-    var readingPalette: HubReadingPalette?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
             HStack(spacing: 10) {
                 Circle()
-                    .fill(readingPalette?.emphasis ?? HubColor.accent)
+                    .fill(HubColor.accent)
                     .frame(width: 28, height: 28)
                     .overlay(
                         Text("L")
@@ -708,32 +931,29 @@ private struct HubSidebar: View {
                             .foregroundStyle(.white)
                     )
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("Lingobar")
+                    Text(AppDistribution.isStore ? "LingoPeek" : "Lingobar")
                         .font(.system(size: 16, weight: .semibold))
-                        .foregroundStyle(readingPalette == nil ? HubColor.primaryText : .primary)
+                        .foregroundStyle(HubColor.primaryText)
                         .lineLimit(1)
                         .fixedSize(horizontal: true, vertical: false)
-                    Text("Hub")
+                    Text(AppDistribution.isStore ? "英语学习" : "Hub")
                         .font(.system(size: 11, weight: .medium))
-                        .foregroundStyle(readingPalette == nil ? HubColor.secondaryText : .secondary)
+                        .foregroundStyle(HubColor.secondaryText)
                 }
                 .layoutPriority(1)
                 Spacer(minLength: 0)
-                HubIconButton(
-                    systemName: "xmark", help: "关闭", action: onClose, readingPalette: readingPalette
-                )
+                HubIconButton(systemName: "xmark", help: "关闭", action: onClose)
             }
             .padding(.horizontal, 10)
             .padding(.top, 6)
 
             VStack(alignment: .leading, spacing: 7) {
-                HubSectionLabel("学习", readingPalette: readingPalette)
+                HubSectionLabel("学习")
                 ForEach([LingobarHubSection.home, .review, .corpus]) { section in
                     HubSidebarButton(
                         section: section,
                         count: section == .review && reviewCount > 0 ? reviewCount : nil,
-                        isSelected: selectedSection == section,
-                        readingPalette: readingPalette
+                        isSelected: selectedSection == section
                     ) {
                         selectedSection = section
                     }
@@ -741,32 +961,29 @@ private struct HubSidebar: View {
             }
 
             VStack(alignment: .leading, spacing: 7) {
-                HubSectionLabel("我的内容", readingPalette: readingPalette)
+                HubSectionLabel("我的内容")
                 HubSidebarButton(
                     section: .collection,
                     count: collectionCount,
-                    isSelected: selectedSection == .collection,
-                    readingPalette: readingPalette
+                    isSelected: selectedSection == .collection
                 ) {
                     selectedSection = .collection
                 }
                 HubSidebarButton(
                     section: .history,
                     count: historyCount,
-                    isSelected: selectedSection == .history,
-                    readingPalette: readingPalette
+                    isSelected: selectedSection == .history
                 ) {
                     selectedSection = .history
                 }
             }
 
             VStack(alignment: .leading, spacing: 7) {
-                HubSectionLabel("应用", readingPalette: readingPalette)
+                HubSectionLabel("应用")
                 HubSidebarButton(
                     section: .settings,
                     count: nil,
-                    isSelected: selectedSection == .settings,
-                    readingPalette: readingPalette
+                    isSelected: selectedSection == .settings
                 ) {
                     selectedSection = .settings
                 }
@@ -776,17 +993,17 @@ private struct HubSidebar: View {
 
             HStack(spacing: 8) {
                 Circle()
-                    .fill(isSetupReady ? HubColor.ok : HubColor.warn)
+                    .fill(isSetupReady || AppDistribution.isStore ? HubColor.ok : HubColor.warn)
                     .frame(width: 8, height: 8)
-                Text(isSetupReady ? "已就绪" : "需完成必填项")
+                Text(AppDistribution.isStore ? (isSetupReady ? "AI 已配置" : "本机学习") : (isSetupReady ? "已就绪" : "划词待设置"))
                     .font(.system(size: 12, weight: .medium))
-                    .foregroundStyle(readingPalette == nil ? HubColor.secondaryText : .secondary)
+                    .foregroundStyle(HubColor.secondaryText)
             }
             .padding(.horizontal, 12)
             .padding(.bottom, 6)
         }
         .padding(.vertical, 10)
-        .padding(.horizontal, readingPalette == nil ? 6 : 13)
+        .padding(.horizontal, 6)
     }
 }
 
@@ -794,34 +1011,31 @@ private struct HubSidebarButton: View {
     var section: LingobarHubSection
     var count: Int?
     var isSelected: Bool
-    var readingPalette: HubReadingPalette?
     var action: () -> Void
-
-    private var secondaryText: Color { readingPalette == nil ? HubColor.secondaryText : .secondary }
 
     var body: some View {
         Button(action: action) {
             HStack(spacing: 10) {
                 Image(systemName: section.symbolName)
                     .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(isSelected ? (readingPalette?.accent ?? HubColor.accentText) : secondaryText)
+                    .foregroundStyle(isSelected ? HubColor.accentText : HubColor.secondaryText)
                     .frame(width: 18)
                 VStack(alignment: .leading, spacing: 2) {
                     Text(section.title)
                         .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(readingPalette == nil ? HubColor.primaryText : .primary)
+                        .foregroundStyle(HubColor.primaryText)
                     Text(section.subtitle)
                         .font(.system(size: 10, weight: .medium))
-                        .foregroundStyle(readingPalette == nil ? HubColor.tertiaryText : .secondary)
+                        .foregroundStyle(HubColor.tertiaryText)
                 }
                 Spacer(minLength: 4)
                 if let count {
                     Text("\(count)")
                         .font(.system(size: 10, weight: .bold))
-                        .foregroundStyle(isSelected ? (readingPalette?.accent ?? HubColor.accentText) : secondaryText)
+                        .foregroundStyle(isSelected ? HubColor.accentText : HubColor.secondaryText)
                         .padding(.horizontal, 7)
                         .padding(.vertical, 3)
-                        .background(Capsule().fill(readingPalette?.paper ?? HubColor.chip))
+                        .background(Capsule().fill(HubColor.chip))
                 }
             }
             .padding(.horizontal, 10)
@@ -829,7 +1043,7 @@ private struct HubSidebarButton: View {
             .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
             .background(
                 RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .fill(isSelected ? (readingPalette?.selection ?? HubColor.selectedFill) : .clear)
+                    .fill(isSelected ? HubColor.selectedFill : .clear)
             )
         }
         .buttonStyle(.plain)
@@ -847,6 +1061,12 @@ private struct HubHistoryPane: View {
     var onSave: (LingobarHubLibraryItem) -> Void
     var onDelete: (LingobarHubLibraryItem) -> Void
 
+    private var statefulHistoryLabel: String {
+        AppSettings.recordsHistory
+            ? "自动保留最近 \(LingobarHistoryLimits.defaultRecordLimit) 条成功查询，已保存的记录另行保留。"
+            : "自动记录已关闭。已有历史和手动保存的记录仍会保留。"
+    }
+
     private var historyRows: [HubHistoryDisplayRow] {
         items.map(HubHistoryDisplayRow.init)
     }
@@ -858,7 +1078,7 @@ private struct HubHistoryPane: View {
                     Text("历史")
                         .font(.system(size: 23, weight: .bold))
                         .foregroundStyle(HubColor.primaryText)
-                    Text("自动记录选中过的句子，最近 50 条完整快照。")
+                    Text(statefulHistoryLabel)
                         .font(.system(size: 12, weight: .medium))
                         .foregroundStyle(HubColor.secondaryText)
                 }
@@ -868,7 +1088,7 @@ private struct HubHistoryPane: View {
             .padding(.horizontal, 18)
 
             if items.isEmpty {
-                HubEmptyState(title: "暂无历史", subtitle: "完成一次 AI 动作后会自动记录。")
+                HubEmptyState(title: "暂无历史", subtitle: AppSettings.recordsHistory ? "完成一次 AI 操作后，原文和结果会出现在这里。" : "结果页点「保存」可保留一条记录。可在设置的「收藏」页开启自动记录。")
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 ScrollView {
@@ -1002,7 +1222,7 @@ private struct HubHistoryRow: View {
                 HubIconButton(systemName: "doc.on.doc", help: "复制") {
                     onCopy(item.id)
                 }
-                HubIconButton(systemName: "arrow.up.forward.square", help: "打开完整快照") {
+                HubIconButton(systemName: "arrow.up.forward.square", help: "查看原结果") {
                     onOpen(item.id)
                 }
                 HubIconButton(systemName: item.isSaved ? "bookmark.fill" : "bookmark", help: item.isSaved ? "已保存" : "保存") {
@@ -1061,6 +1281,7 @@ private struct LibraryPane: View {
     var selectedID: UUID?
     var emptyTitle: String
     var emptySubtitle: String
+    var onBrowseExample: (() -> Void)?
     var detailWidth: CGFloat
     var onSelect: (LingobarHubLibraryItem) -> Void
     var onCopy: (LingobarHubLibraryItem) -> Void
@@ -1080,6 +1301,7 @@ private struct LibraryPane: View {
         selectedID: UUID?,
         emptyTitle: String,
         emptySubtitle: String,
+        onBrowseExample: (() -> Void)? = nil,
         detailWidth: CGFloat,
         onSelect: @escaping (LingobarHubLibraryItem) -> Void,
         onCopy: @escaping (LingobarHubLibraryItem) -> Void,
@@ -1098,6 +1320,7 @@ private struct LibraryPane: View {
         self.selectedID = selectedID
         self.emptyTitle = emptyTitle
         self.emptySubtitle = emptySubtitle
+        self.onBrowseExample = onBrowseExample
         self.detailWidth = detailWidth
         self.onSelect = onSelect
         self.onCopy = onCopy
@@ -1149,8 +1372,20 @@ private struct LibraryPane: View {
                 }
 
                 if items.isEmpty {
-                    HubEmptyState(title: emptyTitle, subtitle: emptySubtitle)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    VStack(spacing: 16) {
+                        HubEmptyState(title: emptyTitle, subtitle: emptySubtitle)
+                        if let onBrowseExample {
+                            Button("前往学习首页", action: onBrowseExample)
+                                .buttonStyle(HubSecondaryButtonStyle())
+                        } else {
+                            Button("清除筛选") {
+                                query = ""
+                                selectedFilter = .all
+                            }
+                            .buttonStyle(HubSecondaryButtonStyle())
+                        }
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else {
                     ScrollView {
                         LazyVStack(spacing: 9) {
@@ -1170,21 +1405,23 @@ private struct LibraryPane: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
 
-            Rectangle()
-                .fill(HubColor.hairline)
-                .frame(width: 1)
-                .padding(.vertical, 12)
+            if let selectedItem {
+                Rectangle()
+                    .fill(HubColor.hairline)
+                    .frame(width: 1)
+                    .padding(.vertical, 12)
 
-            HubItemDetailPane(
-                item: selectedItem,
-                emptyTitle: emptyTitle,
-                width: detailWidth,
-                onCopy: onCopy,
-                onDelete: onDelete,
-                onRelaunch: onRelaunch,
-                onCollect: onCollect,
-                reviewButton: reviewButton
-            )
+                HubItemDetailPane(
+                    item: selectedItem,
+                    emptyTitle: emptyTitle,
+                    width: detailWidth,
+                    onCopy: onCopy,
+                    onDelete: onDelete,
+                    onRelaunch: onRelaunch,
+                    onCollect: onCollect,
+                    reviewButton: reviewButton
+                )
+            }
         }
     }
 }
@@ -1256,6 +1493,10 @@ private struct HubLibraryCard: View {
     }
 }
 
+extension LingobarHubLibraryItem {
+    var isManualEntry: Bool { kind == .collection && source == "手动添加" && actionTitle == "手动" }
+}
+
 private struct HubItemDetailPane: View {
     var item: LingobarHubLibraryItem?
     var emptyTitle: String
@@ -1299,9 +1540,11 @@ private struct HubItemDetailPane: View {
 
                 ScrollView {
                     VStack(alignment: .leading, spacing: 12) {
-                        HubDetailBlock(title: "内容", value: item.visibleText)
+                        if item.visibleText != item.title {
+                            HubDetailBlock(title: "内容", value: item.visibleText)
+                        }
                         if !item.note.isEmpty {
-                            HubDetailBlock(title: "备注", value: item.note)
+                            HubDetailBlock(title: "释义与笔记", value: item.note)
                         }
                         if !item.sourceText.isEmpty, item.sourceText != item.visibleText {
                             HubDetailBlock(title: "原文", value: item.sourceText)
@@ -1315,14 +1558,18 @@ private struct HubItemDetailPane: View {
                     Button {
                         onRelaunch(item)
                     } label: {
-                        Label("继续处理", systemImage: "arrow.up.forward.square")
-                            .frame(maxWidth: .infinity)
+                        if item.isManualEntry {
+                            Label("编辑表达…", systemImage: "pencil").frame(maxWidth: .infinity)
+                        } else {
+                            Label(item.resultSnapshots.isEmpty ? "用此文本新建…" : "查看原结果", systemImage: "arrow.up.forward.square")
+                                .frame(maxWidth: .infinity)
+                        }
                     }
-                    .buttonStyle(HubPrimaryButtonStyle())
+                    .buttonStyle(HubSecondaryButtonStyle())
 
                     if let reviewButton {
                         reviewButton(item)
-                            .buttonStyle(HubSecondaryButtonStyle())
+                            .buttonStyle(HubPrimaryButtonStyle())
                     }
 
                     if let onCollect, item.kind == .history {
@@ -1354,6 +1601,17 @@ private struct HubSettingsPane: View {
     var onOpenAccessibility: () -> Void
     @State private var confirmsLearningClear = false
 
+    private var sections: [LingobarSettingsSectionDescriptor] {
+        let all = LingobarSettingsSectionDescriptor.all
+        guard AppDistribution.isStore else { return all }
+        return all.filter { $0.id != .trigger }.map { section in
+            var item = section
+            if item.id == .permissions { item.title = "隐私" }
+            item.requiresSetupGate = false
+            return item
+        }
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             VStack(alignment: .leading, spacing: 12) {
@@ -1363,7 +1621,7 @@ private struct HubSettingsPane: View {
 
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 6) {
-                        ForEach(LingobarSettingsSectionDescriptor.all) { section in
+                        ForEach(sections) { section in
                             HubSettingsSubnavButton(
                                 title: section.title,
                                 needsAttention: section.requiresSetupGate && state.settings.settingsSetupGate.sectionIDsNeedingAttention.contains(section.id),
@@ -1406,10 +1664,21 @@ private struct HubSettingsPane: View {
                 Text("离线预览使用内置示例，无需连接 AI 服务。")
                     .foregroundStyle(HubColor.secondaryText)
             } else {
-                AISettingsSection(state: state)
+                AISettingsSection(
+                    onNext: {
+                        if state.settings.accessibilityPermissionGranted {
+                            state.selectedSection = .home
+                        } else {
+                            state.showSettings(.permissions)
+                        }
+                    },
+                    nextTitle: state.settings.accessibilityPermissionGranted ? "返回学习首页" : "下一步 · 允许读取选区"
+                )
             }
         case .permissions:
-            if AppSettings.isLearningPreview {
+            if AppDistribution.isStore {
+                LearningPrivacyView(state: state)
+            } else if AppSettings.isLearningPreview {
                 Text("请从学习首页模拟划词。离线预览无需辅助功能权限。")
                     .foregroundStyle(HubColor.secondaryText)
             } else {
@@ -1422,6 +1691,18 @@ private struct HubSettingsPane: View {
         case .collection:
             CollectionSettingsSection(state: state)
             HubSettingsGroup(title: "本地学习资料") {
+                HubToggleRow(
+                    title: "自动记录历史和遇见次数",
+                    subtitle: "开启后将成功查询的原文和结果存在本机。关闭后仍可手动收藏和保存。",
+                    isOn: Binding(
+                        get: { state.recordsHistory },
+                        set: { value in
+                            state.recordsHistory = value
+                            AppSettings.saveRecordsHistory(value)
+                        }
+                    )
+                )
+                HubDivider()
                 Text("可清空此应用中的历史、收藏、语料遇见记录、复习卡片和评分。")
                     .font(.system(size: 12))
                     .foregroundStyle(HubColor.secondaryText)
@@ -1437,7 +1718,11 @@ private struct HubSettingsPane: View {
                 }
             }
         case .about:
-            AboutSettingsSection()
+            AboutSettingsSection(onCheckForUpdates: state.onCheckForUpdates)
+            if AppDistribution.isStore {
+                Button("隐私与反馈") { state.showSettings(.permissions) }
+                    .buttonStyle(HubSecondaryButtonStyle())
+            }
         }
     }
 }
@@ -1476,32 +1761,39 @@ private struct GeneralSettingsSection: View {
     @ObservedObject var state: LingobarHubState
 
     var body: some View {
-        HubSettingsGroup(title: "启动") {
-            HubToggleRow(
-                title: "开机时启动",
-                subtitle: "登录 macOS 后自动运行 Lingobar。",
-                isOn: Binding(
-                    get: { state.settings.launchAtLogin },
-                    set: { value in state.saveLaunchAtLogin(value) }
+        if AppDistribution.isStore {
+            HubSettingsGroup(title: "收集英语表达") {
+                Label("按 ⌘N，手动添加一个单词或短语。", systemImage: "plus.square")
+                HubDivider()
+                Text("也可以在其他应用选中英文，打开「服务」菜单，选择「在 LingoPeek 中学习」。如果应用未提供此菜单，可复制文字后手动粘贴。")
+                    .fixedSize(horizontal: false, vertical: true)
+                Button("添加表达…") { state.beginEntry() }
+                    .buttonStyle(HubSecondaryButtonStyle())
+            }
+            .font(.callout)
+            .foregroundStyle(HubColor.secondaryText)
+        } else {
+            HubSettingsGroup(title: "启动") {
+                #if !LINGOPEEK_APP_STORE
+                LoginItemToggle()
+                #endif
+                HubDivider()
+                HubToggleRow(
+                    title: "显示菜单栏图标",
+                    subtitle: "从菜单栏打开 Lingobar Hub 和设置。",
+                    isOn: Binding(
+                        get: { state.settings.showMenuBarIcon },
+                        set: { value in state.saveShowMenuBarIcon(value) }
+                    )
                 )
-            )
-            HubDivider()
-            HubToggleRow(
-                title: "显示菜单栏图标",
-                subtitle: "常驻入口，打开收藏 / 历史 / 设置。",
-                isOn: Binding(
-                    get: { state.settings.showMenuBarIcon },
-                    set: { value in state.saveShowMenuBarIcon(value) }
-                )
-            )
+            }
         }
 
-        HubSettingsGroup(title: "外观") {
+        HubSettingsGroup(title: "学习窗口强调色") {
             LazyVGrid(columns: Self.schemeGridColumns, spacing: 10) {
                 ForEach(LingobarAppearanceScheme.allCases) { scheme in
-                    HubChoiceTile(
-                        title: scheme.title,
-                        subtitle: scheme.subtitle,
+                    HubAccentChoice(
+                        scheme: scheme,
                         isSelected: state.settings.appearanceScheme == scheme
                     ) {
                         state.saveAppearanceScheme(scheme)
@@ -1517,101 +1809,233 @@ private struct GeneralSettingsSection: View {
     ]
 }
 
-private struct AISettingsSection: View {
-    @ObservedObject var state: LingobarHubState
+struct AISettingsSection: View {
+    @ObservedObject private var store = AIServiceStore.shared
+    @StateObject private var state = AIServiceEditor(store: .shared)
+    @State private var confirmRemove = false
+    @State private var confirmDiscard = false
+    var onNext: (() -> Void)? = nil
+    var nextTitle = "返回学习首页"
 
     var body: some View {
-        HubSettingsGroup(title: "模型服务") {
-            HubAIProviderPickerRow(
-                title: "服务商",
-                subtitle: "兼容 OpenAI 的服务可自定义 Base URL。",
-                selection: Binding(
-                    get: { state.settings.aiProvider },
-                    set: { value in state.saveAIProvider(value) }
-                )
-            )
-            HubDivider()
-            HubTextFieldRow(
-                title: "模型",
-                subtitle: "例如 deepseek-v4-flash。",
-                text: Binding(
-                    get: { state.settings.model },
-                    set: { value in state.saveModel(value) }
-                )
-            )
-            if state.settings.aiProvider.showsBaseURLField {
-                HubDivider()
-                HubTextFieldRow(
-                    title: "Base URL",
-                    subtitle: "兼容 OpenAI 的接口地址。",
-                    text: Binding(
-                        get: { state.settings.baseURLString },
-                        set: { value in state.saveBaseURL(value) }
-                    )
-                )
+        VStack(alignment: .leading, spacing: 16) {
+            if store.hasLegacyCredential && !store.isManaged {
+                legacyKey
             }
-        }
-
-        HubSettingsGroup(title: "发送与本地历史") {
-            Text("发送给 AI：\(AppSettings.aiSendingDescription)")
-                .font(.system(size: 12))
-                .foregroundStyle(HubColor.secondaryText)
-            HubDivider()
-            Text("本地历史：\(AppSettings.localHistoryDescription)")
-                .font(.system(size: 12))
-                .foregroundStyle(HubColor.secondaryText)
-        }
-
-        HubSettingsGroup(title: "API Key") {
-            VStack(alignment: .leading, spacing: 12) {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("API Key")
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(HubColor.primaryText)
-                    Text("密钥仅保存在本地，输入新 Key 后点击保存。")
-                        .font(.system(size: 12))
+            HubSettingsGroup(title: store.isManaged ? "由环境变量提供" : "连接你的 AI 服务") {
+                if store.isManaged {
+                    Text(store.configuration.isUsable ? "此配置只在当前启动期间生效。" : "启动参数不完整，请在同一组环境变量中提供密钥、地址和模型。")
                         .foregroundStyle(HubColor.secondaryText)
+                    Text(state.profile.address + " · " + state.profile.model)
+                        .textSelection(.enabled)
+                } else {
+                    serviceFields
                 }
+                if store.loadFailed {
+                    HStack {
+                        Text("无法读取密钥。请检查钥匙串，或重新输入密钥。")
+                            .foregroundStyle(HubColor.warn)
+                        Button("重新读取") { Task { await store.prepare() } }
+                            .buttonStyle(HubSecondaryButtonStyle())
+                    }
+                }
+                if !store.isManaged {
+                    consent
+                }
+                controls
+                feedback
+            }
+            HubSettingsGroup(title: "使用与隐私") {
+                Text("测试只向上方地址发送 ping 和身份验证信息，不发送学习资料。服务商可能按用量收费。")
+                HubDivider()
+                Text(AppSettings.aiSendingDescription)
+                Text(AppSettings.recordsHistory
+                    ? "自动记录已开启，原文和结果会保存在本机。\(AppSettings.localHistoryDescription)"
+                    : "自动记录已关闭，仅保留你手动收藏、保存和复习的资料。\(AppSettings.localHistoryDescription)")
+                if store.configuration.isUsable, let onNext {
+                    Button(nextTitle, action: onNext)
+                        .buttonStyle(HubSecondaryButtonStyle())
+                }
+            }
+            .foregroundStyle(HubColor.secondaryText)
+        }
+        .font(.system(size: 12))
+        .foregroundStyle(HubColor.primaryText)
+        .environment(\.colorScheme, .dark)
+        .disabled(store.busy)
+        .onDisappear { state.reload() }
+    }
 
+    private var serviceFields: some View {
+        Grid(alignment: .leading, horizontalSpacing: 10, verticalSpacing: 10) {
+            GridRow {
+                Text("服务商").fontWeight(.semibold)
+                Picker("服务商", selection: Binding(get: { state.profile.provider }, set: state.selectProvider)) {
+                    ForEach(LingobarAIProvider.allCases) { provider in
+                        Text(provider.title).tag(provider)
+                    }
+                }
+                .labelsHidden()
+                .accessibilityIdentifier("service.provider")
+            }
+            GridRow {
+                Text("接口地址").fontWeight(.semibold)
+                if state.profile.provider.showsBaseURLField {
+                    HStack(spacing: 6) {
+                        TextField("https://…", text: Binding(get: { state.profile.address }, set: state.updateAddress))
+                            .textFieldStyle(.roundedBorder)
+                            .accessibilityIdentifier("service.address")
+                        if !store.savedCustomProfiles.isEmpty {
+                            Menu("已保存") {
+                                ForEach(store.savedCustomProfiles, id: \.address) { profile in
+                                    Button(profile.address) { state.switchProfile(profile) }
+                                }
+                            }
+                            .fixedSize()
+                        }
+                    }
+                } else {
+                    Text(state.profile.address).textSelection(.enabled)
+                }
+            }
+            GridRow {
+                Text("模型").fontWeight(.semibold)
+                HStack(spacing: 6) {
+                    TextField(state.profile.provider.defaultModel,
+                              text: Binding(get: { state.profile.model }, set: state.updateModel))
+                        .textFieldStyle(.roundedBorder)
+                        .accessibilityIdentifier("service.model")
+                    Menu("常用模型") {
+                        ForEach(state.profile.provider.modelOptions, id: \.self) { model in
+                            Button(model) { state.updateModel(model) }
+                        }
+                    }
+                    .fixedSize()
+                }
+            }
+            GridRow {
+                Text("API Key").fontWeight(.semibold)
                 HStack(spacing: 8) {
                     HubTokenInputField(
                         placeholder: state.tokenFieldPlaceholder,
-                        text: $state.tokenDraft,
+                        text: Binding(get: { state.tokenDraft }, set: state.updateToken),
                         revealToken: state.revealToken,
-                        onSubmit: state.saveTokenDraft
+                        onSubmit: { Task { await state.save() } }
                     )
-                    .frame(maxWidth: .infinity)
-
-                    Button(state.revealToken ? "隐藏" : "显示") {
-                        state.revealToken.toggle()
+                    .accessibilityIdentifier("service.credential")
+                    if state.hasPendingTokenDraft {
+                        Button(state.revealToken ? "隐藏" : "显示") { state.revealToken.toggle() }
+                            .buttonStyle(HubSecondaryButtonStyle())
+                            .fixedSize()
                     }
-                    .buttonStyle(HubSecondaryButtonStyle())
-                    .fixedSize()
-
-                    Button("保存") {
-                        state.saveTokenDraft()
+                    if state.hasKey {
+                        Button("移除…") { confirmRemove = true }
+                            .buttonStyle(HubSecondaryButtonStyle())
+                            .fixedSize()
+                            .alert("移除这个地址的密钥？", isPresented: $confirmRemove) {
+                                Button("取消", role: .cancel) {}
+                                Button("移除", role: .destructive) { Task { await state.clear() } }
+                            } message: { Text(state.profile.address) }
                     }
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var consent: some View {
+        if let base = state.profile.baseURL {
+            if base.host == "api.deepseek.com", ["deepseek-chat", "deepseek-reasoner"].contains(state.profile.model.lowercased()) {
+                Text("这是旧模型名。可在「常用模型」中选择 deepseek-flash。")
+                    .foregroundStyle(HubColor.warn)
+            }
+            Toggle(isOn: Binding(
+                get: { state.allowsSending },
+                set: { allowed in
+                    if !allowed && state.profile.account == store.profile.account && store.configuration.isUsable {
+                        state.resetTest()
+                        store.pause()
+                    }
+                    state.allowsSending = allowed
+                }
+            )) {
+                Text("允许在我使用 AI 功能时，将原文或问题发送到 \(base.host ?? base.absoluteString)。")
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .toggleStyle(.checkbox)
+            .accessibilityIdentifier("service.consent")
+        } else {
+            Text("请输入 HTTPS 接口地址，不含密钥、查询参数或片段。本机服务可用 http://localhost。")
+                .foregroundStyle(HubColor.warn)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    private var controls: some View {
+        HStack(spacing: 10) {
+            if !store.isManaged {
+                Button("保存") { Task { await state.save() } }
                     .buttonStyle(HubPrimaryButtonStyle())
-                    .disabled(!state.hasPendingTokenDraft)
-                    .fixedSize()
+                    .disabled(!state.canSave)
+                    .opacity(state.canSave ? 1 : 0.48)
+                    .accessibilityIdentifier("service.save")
+            }
+            Button(state.feedback == .testing ? "测试中…" : "测试连接") { state.testConnection() }
+                .buttonStyle(HubSecondaryButtonStyle())
+                .disabled(!state.canTest)
+                .opacity(state.canTest ? 1 : 0.5)
+                .accessibilityIdentifier("service.test")
+            if store.busy {
+                ProgressView().controlSize(.small)
+            } else if state.hasPendingTokenDraft || state.profile != store.profile {
+                Button("放弃修改") { state.reload() }
+                    .buttonStyle(.borderless)
+                    .foregroundStyle(HubColor.accentText)
+                Spacer()
+                Text("尚未保存").foregroundStyle(HubColor.warn)
+            } else {
+                Spacer()
+                Text(store.paused ? "已停用" : (store.configuration.isUsable ? "已配置" : "未配置"))
+                    .foregroundStyle(store.configuration.isUsable ? HubColor.ok : HubColor.secondaryText)
+            }
+        }
+    }
 
-                    Button("清除") {
-                        state.clearToken()
-                    }
-                    .buttonStyle(HubSecondaryButtonStyle())
-                    .disabled(!state.isSavedTokenConfigured)
-                    .fixedSize()
-                }
+    @ViewBuilder
+    private var feedback: some View {
+        switch state.feedback {
+        case .success(let message):
+            Label(message, systemImage: "checkmark.circle.fill").foregroundStyle(HubColor.ok)
+        case .failure(let message):
+            Label(message, systemImage: "exclamationmark.circle.fill").foregroundStyle(HubColor.warn)
+        case .idle, .testing:
+            if !store.isManaged {
+                Text("密钥用于向此地址验证身份，保存在 Mac 钥匙串中。修改地址会清空未保存的密钥。")
+                    .foregroundStyle(HubColor.secondaryText)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
 
-                HStack(spacing: 8) {
-                    HubBadge(
-                        title: state.tokenStatusTitle,
-                        tint: state.hasPendingTokenDraft ? HubColor.warn : (state.isSavedTokenConfigured ? HubColor.ok : HubColor.tertiaryText)
-                    )
-                    Text(state.settings.setupGateStatus.aiAccessConfigured ? "AI 服务已配置。" : "需要 API Key、Base URL 和模型才能使用 AI 功能。")
-                        .font(.system(size: 11, weight: .medium))
-                        .foregroundStyle(state.settings.setupGateStatus.aiAccessConfigured ? HubColor.ok : HubColor.warn)
+    private var legacyKey: some View {
+        HubSettingsGroup(title: "确认旧版密钥的服务地址") {
+            Text("旧密钥尚未使用。请确认它属于下方地址，再允许发送并转存。转存本身不会联网。")
+                .fixedSize(horizontal: false, vertical: true)
+            Text(store.legacyProfile.baseURL?.absoluteString ?? "旧地址无效，请移除旧密钥并重新配置。")
+                .foregroundStyle(HubColor.accentText)
+                .textSelection(.enabled)
+            HStack {
+                if state.canMigrate {
+                    Button("转存到钥匙串") { Task { await state.save(migrate: true) } }
+                        .disabled(!state.allowsSending)
+                } else if store.legacyProfile.baseURL != nil {
+                    Button("返回旧版配置") { state.switchProfile(store.legacyProfile) }
                 }
+                Button("移除旧密钥…") { confirmDiscard = true }
+                    .alert("移除旧版密钥？", isPresented: $confirmDiscard) {
+                        Button("取消", role: .cancel) {}
+                        Button("移除", role: .destructive) { store.discardLegacy() }
+                    } message: { Text("不会移除已保存在钥匙串中的其他密钥。") }
             }
         }
     }
@@ -1813,7 +2237,7 @@ private struct ActionsSettingsSection: View {
             VStack(alignment: .leading, spacing: 12) {
                 HubTextFieldRow(
                     title: "名称",
-                    subtitle: "显示在 Lingobar、浮标和历史里。",
+                    subtitle: AppDistribution.isStore ? "显示在语言工具栏和历史里。" : "显示在 Lingobar、浮标和历史里。",
                     text: $customTitle
                 )
                 HubDivider()
@@ -1858,20 +2282,22 @@ private struct ActionsSettingsSection: View {
             }
         }
 
-        HubSettingsGroup(title: "默认动作") {
-            HubSegmentedDescriptorRow(
-                title: "英文选区",
-                actions: state.settings.resultProducingActionDescriptors,
-                selectedActionID: state.settings.defaultEnglishActionID,
-                onSelect: state.saveDefaultEnglishActionID
-            )
-            HubDivider()
-            HubSegmentedDescriptorRow(
-                title: "中英混合",
-                actions: state.settings.resultProducingActionDescriptors,
-                selectedActionID: state.settings.defaultChineseMixedActionID,
-                onSelect: state.saveDefaultChineseMixedActionID
-            )
+        if !AppDistribution.isStore {
+            HubSettingsGroup(title: "默认动作") {
+                HubSegmentedDescriptorRow(
+                    title: "英文选区",
+                    actions: state.settings.resultProducingActionDescriptors,
+                    selectedActionID: state.settings.defaultEnglishActionID,
+                    onSelect: state.saveDefaultEnglishActionID
+                )
+                HubDivider()
+                HubSegmentedDescriptorRow(
+                    title: "中英混合",
+                    actions: state.settings.resultProducingActionDescriptors,
+                    selectedActionID: state.settings.defaultChineseMixedActionID,
+                    onSelect: state.saveDefaultChineseMixedActionID
+                )
+            }
         }
     }
 
@@ -1927,48 +2353,60 @@ private struct CollectionSettingsSection: View {
                     }
                 }
             }
-            HubDivider()
-            HubToggleRow(
-                title: "自动读取剪贴板兜底",
-                subtitle: "选区读取失败时尝试读取剪贴板。",
-                isOn: Binding(
-                    get: { state.settings.autoReadClipboard },
-                    set: { value in state.saveAutoReadClipboard(value) }
+        if !AppDistribution.isStore {
+                HubDivider()
+                HubToggleRow(
+                    title: "输入框自动填入剪贴板",
+                    subtitle: "打开空白输入框时，自动填入剪贴板中的文字。",
+                    isOn: Binding(
+                        get: { state.settings.autoReadClipboard },
+                        set: { value in state.saveAutoReadClipboard(value) }
+                    )
                 )
-            )
+        }
         }
     }
 }
 
 private struct AboutSettingsSection: View {
+    let onCheckForUpdates: (() -> Void)?
+    private var aboutText: String {
+        if AppSettings.isLearningPreview { return "在学习首页模拟划词，用内置示例体验语料和复习功能。" }
+        if AppDistribution.isStore { return "记录英语表达，在原句中理解词义，通过间隔复习巩固记忆。通过 Mac App Store 获取更新。" }
+        return "用 Lingobar 划词翻译、输入改写。在语料中回看原句，把常用表达加入复习。"
+    }
+
     var body: some View {
         HubSettingsGroup(title: "关于") {
-            VStack(alignment: .leading, spacing: 12) {
-                HStack(spacing: 12) {
-                    Circle()
-                        .fill(HubColor.accent)
-                        .frame(width: 46, height: 46)
-                        .overlay(
-                            Text("L")
-                                .font(.system(size: 22, weight: .bold))
-                                .foregroundStyle(.white)
-                        )
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text("Lingobar Hub")
-                            .font(.system(size: 17, weight: .bold))
-                            .foregroundStyle(HubColor.primaryText)
-                        Text("收藏、历史与设置")
-                            .font(.system(size: 12, weight: .medium))
-                            .foregroundStyle(HubColor.secondaryText)
-                        Text("版本 \(AppVersion.displayString)")
-                            .font(.system(size: 11, design: .monospaced))
-                            .foregroundStyle(HubColor.tertiaryText)
-                    }
+            HStack(spacing: 12) {
+                Text("L")
+                    .font(.system(size: 22, weight: .bold))
+                    .foregroundStyle(.white)
+                    .frame(width: 46, height: 46)
+                    .background(HubColor.accent, in: Circle())
+                    .accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("LingoPeek")
+                        .font(.system(size: 17, weight: .bold))
+                        .foregroundStyle(HubColor.primaryText)
+                    Text(AppVersion.displayString)
+                        .font(.system(size: 13, weight: .medium))
+                        .monospacedDigit()
+                        .foregroundStyle(HubColor.secondaryText)
+                        .accessibilityIdentifier("settings.about.version")
                 }
-                Text("面向划词优先工作流的 macOS 原生 Hub。")
-                    .font(.system(size: 12))
-                    .foregroundStyle(HubColor.secondaryText)
+                if let onCheckForUpdates {
+                    Spacer(minLength: 8)
+                    Button("检查更新…", action: onCheckForUpdates)
+                        .buttonStyle(HubSecondaryButtonStyle())
+                        .fixedSize()
+                        .accessibilityIdentifier("settings.about.checkForUpdates")
+                }
             }
+            Text(aboutText)
+                .font(.system(size: 12))
+                .foregroundStyle(HubColor.secondaryText)
+                .fixedSize(horizontal: false, vertical: true)
         }
     }
 }
@@ -2249,43 +2687,6 @@ private struct HubToggleRow: View {
     }
 }
 
-private struct HubAIProviderPickerRow: View {
-    var title: String
-    var subtitle: String
-    @Binding var selection: LingobarAIProvider
-
-    init(
-        title: String,
-        subtitle: String,
-        selection: Binding<LingobarAIProvider>
-    ) {
-        self.title = title
-        self.subtitle = subtitle
-        _selection = selection
-    }
-
-    var body: some View {
-        HStack(spacing: 12) {
-            VStack(alignment: .leading, spacing: 4) {
-                Text(title)
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(HubColor.primaryText)
-                Text(subtitle)
-                    .font(.system(size: 12))
-                    .foregroundStyle(HubColor.secondaryText)
-            }
-            Spacer()
-            Picker("", selection: $selection) {
-                ForEach(LingobarAIProvider.allCases) { provider in
-                    Text(provider.title).tag(provider)
-                }
-            }
-            .labelsHidden()
-            .frame(width: 210)
-        }
-    }
-}
-
 private struct HubTextFieldRow: View {
     var title: String
     var subtitle: String
@@ -2431,21 +2832,21 @@ private struct HubIconButton: View {
     var systemName: String
     var help: String
     var action: () -> Void
-    var readingPalette: HubReadingPalette? = nil
 
     var body: some View {
         Button(action: action) {
             Image(systemName: systemName)
                 .font(.system(size: 12, weight: .semibold))
-                .foregroundStyle(readingPalette == nil ? HubColor.secondaryText : .secondary)
+                .foregroundStyle(HubColor.secondaryText)
                 .frame(width: 26, height: 26)
                 .background(
                     RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .fill(readingPalette?.paper ?? HubColor.chip)
+                        .fill(HubColor.chip)
                 )
         }
         .buttonStyle(.plain)
         .help(help)
+        .accessibilityLabel(help)
     }
 }
 
@@ -2492,17 +2893,15 @@ private struct HubEmptyState: View {
 
 private struct HubSectionLabel: View {
     var title: String
-    var readingPalette: HubReadingPalette?
 
-    init(_ title: String, readingPalette: HubReadingPalette? = nil) {
+    init(_ title: String) {
         self.title = title
-        self.readingPalette = readingPalette
     }
 
     var body: some View {
         Text(title)
             .font(.system(size: 10, weight: .bold))
-            .foregroundStyle(readingPalette == nil ? HubColor.tertiaryText : .secondary)
+            .foregroundStyle(HubColor.tertiaryText)
             .textCase(.uppercase)
             .padding(.horizontal, 12)
     }
@@ -2525,7 +2924,7 @@ private struct HubPrimaryButtonStyle: ButtonStyle {
             .padding(.vertical, 9)
             .background(
                 RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .fill(HubColor.accent.opacity(configuration.isPressed ? 0.75 : 1))
+                    .fill(AppSettings.appearanceScheme.actionFill.opacity(configuration.isPressed ? 0.88 : 1))
             )
     }
 }
@@ -2548,25 +2947,26 @@ private struct HubSecondaryButtonStyle: ButtonStyle {
     }
 }
 
-private enum HubColor {
+enum HubColor {
     static let window = Color(red: 0.055, green: 0.059, blue: 0.075).opacity(0.96)
     static let card = Color.white.opacity(0.055)
     static let chip = Color.white.opacity(0.07)
-    static let selectedFill = Color(red: 0.431, green: 0.545, blue: 1.0).opacity(0.16)
+    static var selectedFill: Color { accent.opacity(0.16) }
     static let hairline = Color.white.opacity(0.09)
     static let strongHairline = Color.white.opacity(0.15)
-    static let accent = Color(red: 0.431, green: 0.545, blue: 1.0)
-    static let accentText = Color(red: 0.667, green: 0.714, blue: 1.0)
+    static var accent: Color { AppSettings.appearanceScheme.highlight }
+    static var accentText: Color { AppSettings.appearanceScheme.highlightText }
     static let ok = Color(red: 0.31, green: 0.816, blue: 0.627)
     static let warn = Color(red: 0.878, green: 0.569, blue: 0.361)
     static let primaryText = Color.white.opacity(0.94)
     static let secondaryText = Color.white.opacity(0.66)
-    static let tertiaryText = Color.white.opacity(0.42)
+    static let tertiaryText = Color.white.opacity(0.58)
     static let chipHover = Color.white.opacity(0.11)
 }
 
 private extension Date {
     var hubRelativeString: String {
+        if abs(timeIntervalSinceNow) < 45 { return "刚刚" }
         let formatter = RelativeDateTimeFormatter()
         formatter.locale = Locale(identifier: "zh-Hans")
         formatter.unitsStyle = .short

@@ -1,43 +1,18 @@
 import LingobarCore
 import SwiftUI
 
-struct HubReadingPalette {
-    let scheme: ColorScheme
-
-    var sidebar: Color { surface(light: 0xEEF0F5, dark: 0x232730) }
-    var canvas: Color { surface(light: 0xF7F8FB, dark: 0x1A1D25) }
-    var paper: Color { surface(light: 0xFFFFFF, dark: 0x1F232D) }
-    var well: Color { surface(light: 0xF3F5F9, dark: 0x242933) }
-    var accent: Color { surface(light: 0x3D4F9E, dark: 0xB1C0FF) }
-    var emphasis: Color { surface(light: 0x4356A5, dark: 0x4E61AF) }
-    var selection: Color { surface(light: 0xE1E7FC, dark: 0x303C5B) }
-    var line: Color { .primary.opacity(scheme == .dark ? 0.12 : 0.10) }
-
-    private func surface(light: UInt32, dark: UInt32) -> Color {
-        let rgb = scheme == .dark ? dark : light
-        return Color(
-            red: Double((rgb >> 16) & 0xFF) / 255,
-            green: Double((rgb >> 8) & 0xFF) / 255,
-            blue: Double(rgb & 0xFF) / 255
-        )
-    }
-}
-
 struct CorpusView: View {
     let index: CorpusIndex
     var selectedEntryID: UUID? = nil
     let onRevisit: (CorpusReference) -> Void
-    let onAddToReview: (CorpusEntry, CorpusContext?) -> Void
+    let reviewButton: (CorpusEntry, CorpusContext?) -> ReviewEnqueueButton
 
-    @Environment(\.colorScheme) private var scheme
     @State private var query = ""
     @State private var filter = CorpusFilter.all
     @State private var entryID: UUID?
     @State private var contextID: UUID?
     @FocusState private var searchFocused: Bool
     @FocusState private var listFocused: Bool
-
-    private var palette: HubReadingPalette { HubReadingPalette(scheme: scheme) }
 
     var body: some View {
         let entries = index.filtered(query: query, filter: filter)
@@ -48,9 +23,11 @@ struct CorpusView: View {
                 Text("语料")
                     .font(.system(size: 28, weight: .semibold))
                     .accessibilityAddTraits(.isHeader)
-                Text("遇见按成功的选区查询计数，旧历史每条最多计一次，重访和收藏不计。")
+                Text((entry?.contexts.count ?? 0) > 1
+                     ? "点击「语境」切换原句，比较同一表达的不同用法。"
+                     : "选择一个表达，回看它的原句和释义。")
                     .font(.callout)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(HubColor.secondaryText)
                     .fixedSize(horizontal: false, vertical: true)
             }
 
@@ -70,7 +47,7 @@ struct CorpusView: View {
                 .fixedSize()
                 .padding(.horizontal, 9)
                 .frame(height: 32)
-                .background(palette.paper, in: RoundedRectangle(cornerRadius: 7))
+                .background(HubColor.card, in: RoundedRectangle(cornerRadius: 7))
                 .overlay { controlOutline() }
                 .accessibilityLabel("语料筛选")
                 .accessibilityValue(filter.title)
@@ -82,19 +59,19 @@ struct CorpusView: View {
                     HStack(spacing: 0) {
                         entryList(entries, selectedID: entry.id)
                             .frame(width: min(206, max(146, available.size.width * 0.29)))
-                            .background(palette.well)
+                            .background(HubColor.chip)
                         Rectangle()
-                            .fill(palette.line)
+                            .fill(HubColor.hairline)
                             .frame(width: 1)
                             .accessibilityHidden(true)
                         detail(entry)
                             .id(entry.id)
+                            .background(HubColor.card)
                     }
-                    .background(palette.paper)
                     .clipShape(RoundedRectangle(cornerRadius: 12))
                     .overlay {
                         RoundedRectangle(cornerRadius: 12)
-                            .strokeBorder(palette.line)
+                            .strokeBorder(HubColor.hairline)
                             .allowsHitTesting(false)
                     }
                 }
@@ -105,14 +82,14 @@ struct CorpusView: View {
                     description: Text(index.entries.isEmpty ? "查询或收藏的词和短语会出现在这里。" : "试试其他关键词或筛选条件。")
                 )
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .background(palette.paper, in: RoundedRectangle(cornerRadius: 12))
+                .background(HubColor.card, in: RoundedRectangle(cornerRadius: 12))
             }
         }
-        .padding(.horizontal, 23)
-        .padding(.vertical, 20)
+        .padding(.leading, 23)
+        .padding(.trailing, 13)
+        .padding(.vertical, 10)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .foregroundStyle(.primary)
-        .background(palette.canvas)
+        .foregroundStyle(HubColor.primaryText)
         .onChange(of: selectedEntryID, initial: true) { _, id in
             guard let id else { return }
             query = ""
@@ -124,7 +101,7 @@ struct CorpusView: View {
     private var searchField: some View {
         HStack(spacing: 8) {
             Image(systemName: "magnifyingglass")
-                .foregroundStyle(.secondary)
+                .foregroundStyle(HubColor.secondaryText)
                 .accessibilityHidden(true)
             TextField("搜索表达、释义或来源", text: $query)
                 .textFieldStyle(.plain)
@@ -136,7 +113,7 @@ struct CorpusView: View {
                     searchFocused = true
                 } label: {
                     Image(systemName: "xmark.circle.fill")
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(HubColor.secondaryText)
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("清空搜索")
@@ -146,21 +123,22 @@ struct CorpusView: View {
         .font(.callout)
         .padding(.horizontal, 11)
         .frame(height: 32)
-        .background(palette.paper, in: RoundedRectangle(cornerRadius: 7))
+        .background(HubColor.card, in: RoundedRectangle(cornerRadius: 7))
         .overlay { controlOutline(focused: searchFocused) }
     }
 
     private func controlOutline(focused: Bool = false) -> some View {
         RoundedRectangle(cornerRadius: 7)
-            .strokeBorder(focused ? palette.accent : palette.line)
+            .strokeBorder(focused ? HubColor.accentText : HubColor.hairline)
             .allowsHitTesting(false)
     }
 
     private func entryList(_ entries: [CorpusEntry], selectedID: UUID) -> some View {
         VStack(alignment: .leading, spacing: 0) {
             Text("\(entries.count) 个表达")
+                .help("成功的划词查询计为一次遇见。重访和收藏不计，旧历史每条最多计一次。")
                 .font(.caption.weight(.medium).monospacedDigit())
-                .foregroundStyle(.secondary)
+                .foregroundStyle(HubColor.secondaryText)
                 .padding(.leading, 14)
                 .frame(height: 36)
                 .accessibilityAddTraits(.isHeader)
@@ -203,16 +181,16 @@ struct CorpusView: View {
             VStack(alignment: .leading, spacing: 4) {
                 Text(entry.expression)
                     .font(.system(size: 14, weight: selected ? .semibold : .medium))
-                    .foregroundStyle(selected ? palette.accent : .primary)
+                    .foregroundStyle(selected ? HubColor.accentText : HubColor.primaryText)
                     .lineLimit(2)
                 Text(encounterLabel(for: entry))
                     .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(HubColor.secondaryText)
             }
             .padding(.horizontal, 11)
             .padding(.vertical, 8)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(selected ? palette.selection : .clear, in: RoundedRectangle(cornerRadius: 7))
+            .background(selected ? HubColor.selectedFill : .clear, in: RoundedRectangle(cornerRadius: 7))
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -255,9 +233,10 @@ struct CorpusView: View {
                     HStack {
                         Text("原句")
                             .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(HubColor.secondaryText)
                             .accessibilityAddTraits(.isHeader)
                         Spacer()
+                        SentenceAudioButton(text: context?.sentence ?? entry.expression)
                         if entry.contexts.count > 1, let context {
                             contextMenu(entry, context: context)
                         }
@@ -286,20 +265,15 @@ struct CorpusView: View {
                 "上次 \($0.formatted(corpusDateFormat))"
             }].compactMap { $0 }.joined(separator: "  ·  "))
                 .font(.caption)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(HubColor.secondaryText)
                 .fixedSize(horizontal: singleLine, vertical: true)
         }
     }
 
     private func addToReview(_ entry: CorpusEntry, context: CorpusContext?) -> some View {
-        Button {
-            onAddToReview(entry, context)
-        } label: {
-            Label("加入复习", systemImage: "plus")
-        }
-        .buttonStyle(CorpusPrimaryActionStyle(fill: palette.emphasis))
-        .fixedSize()
-        .accessibilityIdentifier("corpus.addToReview")
+        reviewButton(entry, context)
+            .buttonStyle(CorpusPrimaryActionStyle())
+            .fixedSize()
     }
 
     private func contextMenu(_ entry: CorpusEntry, context: CorpusContext) -> some View {
@@ -324,7 +298,7 @@ struct CorpusView: View {
     private func contextDetail(_ context: CorpusContext, expression: String) -> some View {
         VStack(alignment: .leading, spacing: 17) {
             if let sentence = context.sentence {
-                Text(highlighted(sentence, expression: expression))
+                Text(HighlightedExpression(sentence, expression: expression).attributed)
                     .font(.system(size: 20, design: .serif))
                     .lineSpacing(4)
                     .textSelection(.enabled)
@@ -332,14 +306,14 @@ struct CorpusView: View {
             } else {
                 Text("没有保存原句")
                     .font(.callout)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(HubColor.secondaryText)
             }
 
             if !context.meanings.isEmpty {
                 VStack(alignment: .leading, spacing: 7) {
                     Text("释义")
                         .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(HubColor.secondaryText)
                         .accessibilityAddTraits(.isHeader)
                     ForEach(context.meanings, id: \.self) { meaning in
                         Text(meaning)
@@ -353,7 +327,7 @@ struct CorpusView: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .overlay(alignment: .leading) {
                     Rectangle()
-                        .fill(palette.selection)
+                        .fill(HubColor.accent.opacity(0.5))
                         .frame(width: 2)
                         .accessibilityHidden(true)
                 }
@@ -365,33 +339,12 @@ struct CorpusView: View {
             if !metadata.isEmpty {
                 Label(metadata, systemImage: "doc.text")
                     .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(HubColor.secondaryText)
                     .accessibilityIdentifier("corpus.contextMetadata")
             }
 
             revisitButtons(context)
         }
-    }
-
-    private func highlighted(_ sentence: String, expression: String) -> AttributedString {
-        var text = AttributedString(sentence)
-        let words = expression.split(whereSeparator: \.isWhitespace)
-        let phrase = words.map { word in
-            NSRegularExpression.escapedPattern(for: String(word))
-                .replacingOccurrences(of: "’", with: "'")
-                .replacingOccurrences(of: "'", with: "['’]", options: .literal)
-        }.joined(separator: #"\s+"#)
-        guard !phrase.isEmpty, let regex = try? NSRegularExpression(
-            pattern: #"(?<![\p{L}\p{M}\p{N}])"# + phrase + #"(?![\p{L}\p{M}\p{N}])"#,
-            options: .caseInsensitive
-        ) else { return text }
-        for match in regex.matches(in: sentence, range: NSRange(sentence.startIndex..., in: sentence)) {
-            guard let range = Range(match.range, in: sentence),
-                  let attributedRange = Range(range, in: text) else { continue }
-            text[attributedRange].foregroundColor = palette.accent
-            text[attributedRange].inlinePresentationIntent = .stronglyEmphasized
-        }
-        return text
     }
 
     private func revisitButtons(_ context: CorpusContext) -> some View {
@@ -415,7 +368,7 @@ struct CorpusView: View {
         }
         .font(.callout.weight(.medium))
         .buttonStyle(.link)
-        .tint(palette.accent)
+        .tint(HubColor.accentText)
     }
 
     private func contextTitle(_ context: CorpusContext) -> String {
@@ -436,7 +389,7 @@ struct CorpusView: View {
 }
 
 private struct CorpusPrimaryActionStyle: ButtonStyle {
-    let fill: Color
+    private var fill: Color { AppSettings.appearanceScheme.actionFill }
 
     func makeBody(configuration: Configuration) -> some View {
         configuration.label

@@ -7,15 +7,11 @@ import SwiftUI
 struct SettingsView: View {
     @State private var selectedSection: LingobarSettingsSectionID = Self.initialSection
     @State private var settings = AppSettings.makeSettingsSnapshot()
-    @State private var tokenInput = ""
-    @State private var revealToken = false
     @State private var toastMessage: String?
     @State private var actionDropTargetID: String?
     @State private var customActionTitle = ""
     @State private var customActionPrompt = ""
     @State private var editingCustomActionID: UUID?
-    @State private var aiConnectionTestState = AIConnectionTestState.idle
-    @State private var aiConnectionTestID = UUID()
     private let permissionRefreshTimer = Timer.publish(every: 1, on: .main, in: .common).autoconnect()
 
     private static var initialSection: LingobarSettingsSectionID {
@@ -60,7 +56,11 @@ struct SettingsView: View {
         }
         .frame(width: 760, height: 680)
         .background(Color.clear)
+        .environment(\.colorScheme, .dark)
         .onAppear(perform: refreshSettings)
+        .onReceive(NotificationCenter.default.publisher(for: AppSettings.settingsDidChangeNotification)) { _ in
+            refreshSettings()
+        }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             refreshSettings()
         }
@@ -180,77 +180,10 @@ struct SettingsView: View {
         }
     }
 
-    private var setupGateBannerText: String {
-        let status = settings.setupGateStatus
-        return switch (status.aiAccessConfigured, status.accessibilityPermissionGranted) {
-        case (false, false):
-            "配置 AI 服务并授予辅助功能权限后，Lingobar 才能正常使用。"
-        case (false, true):
-            "配置 AI 服务后，Lingobar 才能正常使用。"
-        case (true, false):
-            "授予辅助功能权限后，Lingobar 才能读取选区。"
-        case (true, true):
-            ""
-        }
-    }
-
-    private var trimmedTokenInput: String {
-        tokenInput.trimmingCharacters(in: .whitespacesAndNewlines)
-    }
-
-    private var hasPendingTokenInput: Bool {
-        !trimmedTokenInput.isEmpty
-    }
-
-    private var isSavedTokenConfigured: Bool {
-        !settings.apiToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-    }
-
-    private var tokenFieldPlaceholder: String {
-        isSavedTokenConfigured ? "已配置，输入新 API Key 可替换" : "sk-..."
-    }
-
-    private var tokenStatusTitle: String {
-        if hasPendingTokenInput && isSavedTokenConfigured {
-            return "待替换"
-        }
-        if hasPendingTokenInput {
-            return "待保存"
-        }
-        if isSavedTokenConfigured {
-            return "已配置"
-        }
-        return "未配置"
-    }
-
-    private var tokenStatusKind: SettingsBadgeKind {
-        if hasPendingTokenInput {
-            return .warn
-        }
-        return isSavedTokenConfigured ? .ok : .muted
-    }
-
-    private var draftAIConfiguration: AIProviderConfiguration {
-        AIProviderConfiguration(
-            apiToken: hasPendingTokenInput ? trimmedTokenInput : settings.apiToken,
-            baseURLString: settings.baseURLString,
-            model: settings.model
-        )
-    }
-
-    private var canTestAIConnection: Bool {
-        draftAIConfiguration.isUsable && !aiConnectionTestState.isTesting
-    }
-
     private var generalSection: some View {
         VStack(spacing: 22) {
             SettingsGroup(title: "启动") {
-                SettingsRow(title: "开机时启动", description: "登录 macOS 后自动运行 Lingobar") {
-                    SettingsSwitch(isOn: binding(
-                        get: \.launchAtLogin,
-                        set: { AppSettings.saveLaunchAtLogin($0) }
-                    ))
-                }
+                LoginItemToggle().padding(14)
                 SettingsRow(title: "显示菜单栏图标", description: "在系统菜单栏常驻入口") {
                     SettingsSwitch(isOn: binding(
                         get: \.showMenuBarIcon,
@@ -259,7 +192,7 @@ struct SettingsView: View {
                 }
             }
 
-            SettingsGroup(title: "外观") {
+            SettingsGroup(title: "学习窗口强调色") {
                 LazyVGrid(
                     columns: [
                         GridItem(.flexible(), spacing: 9),
@@ -268,7 +201,7 @@ struct SettingsView: View {
                     spacing: 9
                 ) {
                     ForEach(LingobarAppearanceScheme.allCases) { scheme in
-                        AppearanceSchemeCard(
+                        HubAccentChoice(
                             scheme: scheme,
                             isSelected: settings.appearanceScheme == scheme
                         ) {
@@ -283,162 +216,7 @@ struct SettingsView: View {
     }
 
     private var aiSection: some View {
-        VStack(spacing: 22) {
-            if !settings.settingsSetupGate.isReady {
-                GateBanner(text: setupGateBannerText)
-            }
-
-            SettingsGroup(title: "模型服务") {
-                SettingsRow(title: "服务商", description: "选择 AI 接入来源") {
-                    SettingsMenu(
-                        selection: Binding(
-                            get: { settings.aiProvider },
-                            set: { provider in
-                                settings.selectAIProvider(provider)
-                                AppSettings.saveAIProvider(provider)
-                                AppSettings.saveModel(settings.model)
-                                AppSettings.saveBaseURL(settings.baseURLString)
-                                resetAIConnectionTest()
-                            }
-                        ),
-                        options: LingobarAIProvider.allCases,
-                        title: \.title
-                    )
-                    .frame(width: 220)
-                }
-
-                SettingsRow(title: "模型") {
-                    HStack(spacing: 8) {
-                        SettingsTextField(
-                            placeholder: settings.aiProvider.defaultModel,
-                            text: Binding(
-                                get: { settings.model },
-                                set: { model in
-                                    settings.model = model
-                                    AppSettings.saveModel(model)
-                                    resetAIConnectionTest()
-                                }
-                            )
-                        )
-                        .frame(width: 220)
-
-                        Menu {
-                            ForEach(settings.aiProvider.modelOptions, id: \.self) { option in
-                                Button(option) {
-                                    settings.model = option
-                                    AppSettings.saveModel(option)
-                                    resetAIConnectionTest()
-                                }
-                            }
-                        } label: {
-                            HStack(spacing: 4) {
-                                Text("预设")
-                                Image(systemName: "chevron.down")
-                                    .font(.system(size: 9, weight: .semibold))
-                            }
-                        }
-                        .buttonStyle(SettingsInlineButtonStyle())
-                    }
-                }
-
-                SettingsRow(title: "API Key", description: "密钥仅保存在本地，不上传", required: true) {
-                    HStack(spacing: 8) {
-                        Group {
-                            if revealToken {
-                                TextField(tokenFieldPlaceholder, text: $tokenInput)
-                            } else {
-                                SecureField(tokenFieldPlaceholder, text: $tokenInput)
-                            }
-                        }
-                        .textFieldStyle(.plain)
-                        .font(.system(size: 13, design: .monospaced))
-                        .foregroundStyle(SettingsColor.text)
-                        .padding(.vertical, 8)
-                        .padding(.leading, 11)
-                        .onSubmit(saveTokenInput)
-                        .onChange(of: tokenInput) { _, _ in
-                            resetAIConnectionTest()
-                        }
-
-                        Button(revealToken ? "隐藏" : "显示") {
-                            revealToken.toggle()
-                        }
-                        .buttonStyle(SettingsInlineButtonStyle())
-
-                        Button("保存", action: saveTokenInput)
-                        .buttonStyle(SettingsPrimaryButtonStyle())
-                        .disabled(!hasPendingTokenInput)
-                    }
-                    .frame(width: 326)
-                    .background(SettingsColor.chipHover, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                    .overlay {
-                        RoundedRectangle(cornerRadius: 8, style: .continuous)
-                            .stroke(SettingsColor.hairline, lineWidth: 1)
-                    }
-                }
-
-                SettingsRow(title: "Token 状态") {
-                    HStack(spacing: 8) {
-                        SettingsBadge(
-                            kind: tokenStatusKind,
-                            title: tokenStatusTitle,
-                            systemName: isSavedTokenConfigured && !hasPendingTokenInput ? "checkmark" : nil
-                        )
-                        Button("清除", action: clearSavedToken)
-                        .buttonStyle(SettingsInlineButtonStyle())
-                        .disabled(!isSavedTokenConfigured)
-                    }
-                }
-
-                if settings.aiProvider.showsBaseURLField {
-                    SettingsRow(title: "Base URL", description: "兼容 OpenAI 协议的接口地址") {
-                        SettingsTextField(
-                            placeholder: "https://.../v1",
-                            text: Binding(
-                                get: { settings.baseURLString },
-                                set: { value in
-                                    settings.baseURLString = value
-                                    AppSettings.saveBaseURL(value)
-                                    resetAIConnectionTest()
-                                }
-                            )
-                        )
-                        .frame(width: 260)
-                    }
-                }
-
-                SettingsRow(title: "连接测试", description: "使用当前 API Key、Base URL 和模型发送轻量 ping") {
-                    VStack(alignment: .trailing, spacing: 6) {
-                        HStack(spacing: 8) {
-                            SettingsBadge(
-                                kind: aiConnectionTestState.badgeKind,
-                                title: aiConnectionTestState.title,
-                                systemName: aiConnectionTestState.systemName
-                            )
-                            Button(aiConnectionTestState.isTesting ? "测试中" : "测试") {
-                                testAIConnection()
-                            }
-                            .buttonStyle(SettingsPrimaryButtonStyle())
-                            .disabled(!canTestAIConnection)
-                        }
-
-                        if let message = aiConnectionTestState.message {
-                            Text(message)
-                                .font(.system(size: 11.5))
-                                .foregroundStyle(SettingsColor.text3)
-                                .lineLimit(2)
-                                .multilineTextAlignment(.trailing)
-                                .frame(width: 326, alignment: .trailing)
-                        }
-                    }
-                }
-            }
-
-            SettingsGroup(title: "发送与本地历史") {
-                SettingsRow(title: "发送给 AI", description: AppSettings.aiSendingDescription) { EmptyView() }
-                SettingsRow(title: "本地历史", description: AppSettings.localHistoryDescription) { EmptyView() }
-            }
-        }
+        AISettingsSection()
     }
 
     private var permissionsSection: some View {
@@ -681,7 +459,7 @@ struct SettingsView: View {
                 Text("Lingobar")
                     .font(.system(size: 18, weight: .semibold))
                     .foregroundStyle(SettingsColor.text)
-                Text("版本 \(AppVersion.displayString)")
+                Text(AppVersion.displayString)
                     .font(.system(size: 12, design: .monospaced))
                     .foregroundStyle(SettingsColor.text3)
                 Text("选区优先的英语阅读、表达与记忆工具。")
@@ -912,79 +690,6 @@ struct SettingsView: View {
         settings = AppSettings.makeSettingsSnapshot()
     }
 
-    private func saveTokenInput() {
-        guard !trimmedTokenInput.isEmpty else {
-            return
-        }
-        AppSettings.saveAPIToken(trimmedTokenInput)
-        tokenInput = ""
-        refreshSettings()
-        flash("API Key 已保存")
-    }
-
-    private func clearSavedToken() {
-        AppSettings.deleteAPIToken()
-        tokenInput = ""
-        refreshSettings()
-        resetAIConnectionTest()
-        flash("API Key 已清除")
-    }
-
-    private func testAIConnection() {
-        if AppSettings.isLearningPreview {
-            aiConnectionTestState = .success("离线预览使用内置示例。")
-            return
-        }
-        let configuration = draftAIConfiguration
-        guard configuration.isUsable else {
-            aiConnectionTestState = .failure("请先填写 API Key、Base URL 和模型。")
-            return
-        }
-
-        let testID = UUID()
-        aiConnectionTestID = testID
-        aiConnectionTestState = .testing
-
-        Task { @MainActor in
-            do {
-                let response = try await OpenAICompatibleClient(configuration: configuration).testConnection()
-                guard aiConnectionTestID == testID else {
-                    return
-                }
-                aiConnectionTestState = .success(Self.compactAIConnectionMessage(response))
-                refreshSettings()
-            } catch {
-                guard aiConnectionTestID == testID else {
-                    return
-                }
-                aiConnectionTestState = .failure(Self.compactAIConnectionError(error))
-            }
-        }
-    }
-
-    private func resetAIConnectionTest() {
-        aiConnectionTestID = UUID()
-        aiConnectionTestState = .idle
-    }
-
-    private static func compactAIConnectionMessage(_ response: String) -> String {
-        let compact = response
-            .replacingOccurrences(of: "\n", with: " ")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !compact.isEmpty else {
-            return "模型已响应。"
-        }
-        return "模型返回：\(String(compact.prefix(80)))"
-    }
-
-    private static func compactAIConnectionError(_ error: Error) -> String {
-        let message = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
-        let compact = message
-            .replacingOccurrences(of: "\n", with: " ")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        return String(compact.prefix(140))
-    }
-
     private func flash(_ message: String) {
         withAnimation(.timingCurve(0.22, 0.61, 0.36, 1, duration: 0.18)) {
             toastMessage = message
@@ -1212,61 +917,6 @@ private enum SettingsBadgeKind {
     case muted
 }
 
-private enum AIConnectionTestState: Equatable {
-    case idle
-    case testing
-    case success(String)
-    case failure(String)
-
-    var isTesting: Bool {
-        self == .testing
-    }
-
-    var title: String {
-        switch self {
-        case .idle:
-            "未测试"
-        case .testing:
-            "测试中"
-        case .success:
-            "联通"
-        case .failure:
-            "失败"
-        }
-    }
-
-    var message: String? {
-        switch self {
-        case .success(let message), .failure(let message):
-            message
-        case .idle, .testing:
-            nil
-        }
-    }
-
-    var badgeKind: SettingsBadgeKind {
-        switch self {
-        case .success:
-            .ok
-        case .failure:
-            .warn
-        case .idle, .testing:
-            .muted
-        }
-    }
-
-    var systemName: String? {
-        switch self {
-        case .success:
-            "checkmark"
-        case .failure:
-            "exclamationmark.triangle.fill"
-        case .idle, .testing:
-            nil
-        }
-    }
-}
-
 private struct SettingsBadge: View {
     var kind: SettingsBadgeKind
     var title: String
@@ -1370,29 +1020,6 @@ private struct SettingsIconButtonStyle: ButtonStyle {
     }
 }
 
-private struct GateBanner: View {
-    var text: String
-
-    var body: some View {
-        HStack(spacing: 9) {
-            Image(systemName: "exclamationmark.triangle.fill")
-                .font(.system(size: 14, weight: .semibold))
-            Text(text)
-                .font(.system(size: 12.5))
-        }
-        .foregroundStyle(SettingsColor.warn)
-        .lineSpacing(3)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(.horizontal, 14)
-        .padding(.vertical, 11)
-        .background(SettingsColor.warn.opacity(0.13), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .stroke(SettingsColor.warn.opacity(0.25), lineWidth: 1)
-        }
-    }
-}
-
 private struct ActionSegmentedControl: View {
     var actions: [LanguageAction]
     @Binding var selection: LanguageAction
@@ -1469,77 +1096,6 @@ private struct ActionNote: View {
             .padding(.horizontal, 8)
             .padding(.vertical, 2)
             .background(SettingsColor.chip, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
-    }
-}
-
-private struct AppearanceSchemeCard: View {
-    var scheme: LingobarAppearanceScheme
-    var isSelected: Bool
-    var onSelect: () -> Void
-
-    var body: some View {
-        Button(action: onSelect) {
-            VStack(alignment: .leading, spacing: 7) {
-                ZStack(alignment: .bottomLeading) {
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .fill(scheme.previewFill)
-                    RoundedRectangle(cornerRadius: 4, style: .continuous)
-                        .fill(scheme.accentFill)
-                        .frame(width: 36, height: 8)
-                        .padding(.leading, 10)
-                        .padding(.bottom, 10)
-                }
-                .frame(height: 46)
-                .overlay {
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .stroke(Color.black.opacity(0.15), lineWidth: 1)
-                }
-
-                HStack(spacing: 6) {
-                    Text(scheme.title)
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(SettingsColor.text)
-                    Spacer()
-                    if isSelected {
-                        Image(systemName: "checkmark")
-                            .font(.system(size: 11, weight: .bold))
-                            .foregroundStyle(SettingsColor.accentText)
-                    }
-                }
-
-                Text(scheme.subtitle)
-                    .font(.system(size: 11))
-                    .foregroundStyle(SettingsColor.text3)
-            }
-            .padding(10)
-            .background(isSelected ? SettingsColor.accentWeak : Color.clear, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
-            .overlay {
-                RoundedRectangle(cornerRadius: 11, style: .continuous)
-                    .stroke(isSelected ? SettingsColor.accent : SettingsColor.hairline, lineWidth: 1)
-            }
-            .contentShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
-        }
-        .buttonStyle(.plain)
-    }
-}
-
-private extension LingobarAppearanceScheme {
-    var previewFill: Color {
-        switch self {
-        case .glass: Color(red: 244 / 255, green: 246 / 255, blue: 249 / 255)
-        case .tool: Color(red: 28 / 255, green: 29 / 255, blue: 36 / 255)
-        case .reader: Color(red: 250 / 255, green: 246 / 255, blue: 239 / 255)
-        case .brand: Color(red: 26 / 255, green: 19 / 255, blue: 32 / 255)
-        }
-    }
-
-    var accentFill: Color {
-        switch self {
-        case .glass: Color(red: 10 / 255, green: 132 / 255, blue: 255 / 255)
-        case .tool: Color(red: 139 / 255, green: 155 / 255, blue: 255 / 255)
-        case .reader: Color(red: 192 / 255, green: 103 / 255, blue: 60 / 255)
-        case .brand: Color(red: 255 / 255, green: 122 / 255, blue: 89 / 255)
-        }
     }
 }
 

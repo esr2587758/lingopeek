@@ -1,4 +1,4 @@
-import Foundation
+import AppKit
 import LingobarCore
 import Testing
 @testable import LingoPeekApp
@@ -6,6 +6,198 @@ import Testing
 @MainActor
 @Suite(.serialized)
 struct WorkflowTests {
+    @Test
+    func editingOrClearingTheSourceBlocksOldActionsUntilRegeneration() async throws {
+        let fixture = try WorkflowFixture()
+        defer { fixture.cleanUp() }
+        let model = fixture.model
+        model.presentSnapshot(
+            sourceText: WorkflowFixture.sentence, sourceAppName: "Fixture", sourceAction: .translate,
+            resultSnapshot: WorkflowFixture.translation("older result")
+        )
+        model.toggleFollowUpPane()
+        model.toggleFollowUpContextAnchor()
+        model.followUpDraft = "unsent"
+        model.updateSelectedText("She bought a new bag.")
+        #expect(model.isResultStale)
+        #expect(model.followUpDraft == "unsent")
+        try assertResultCannotBeUsed(fixture)
+        model.updateSelectedText("   ")
+        model.regenerateCurrentAction()
+        #expect(fixture.requests.isEmpty)
+        model.updateSelectedText("She bought a new bag.")
+        model.regenerateCurrentAction()
+        try await waitUntil { model.status == "AI 完成" }
+        #expect(model.canUseResult)
+        #expect(model.saveCurrentPhrase() != nil)
+        #expect(try fixture.phraseStore.load().map(\.sourceText) == ["She bought a new bag."])
+        #expect(try fixture.historyStore.load().map(\.sourceText) == ["She bought a new bag."])
+    }
+
+    @Test
+    func editingTypedInputCancelsTheOldRequestAndInvalidatesCompletedResults() async throws {
+        let fixture = try WorkflowFixture()
+        defer { fixture.cleanUp() }
+        let model = fixture.model
+        model.present(selection: nil, prefillsClipboard: false)
+        model.inputText = "slow translation"
+        model.submitInput()
+        try await waitUntil { fixture.requests.count == 1 }
+        model.inputText = "another draft"
+        try await waitUntil { WorkflowURLProtocol.fixture.responsesCancelled == 1 }
+        #expect(model.isResultStale)
+        try assertResultCannotBeUsed(fixture)
+        model.submitInput()
+        try await waitUntil { model.status == "AI 完成" }
+        #expect(model.canUseResult)
+        model.inputText = "last draft"
+        #expect(!model.canUseResult)
+        #expect(model.saveCurrentPhrase() == nil)
+        model.inputText = ""
+        #expect(!model.showsResult)
+        #expect(try fixture.historyStore.load().map(\.sourceText) == ["another draft"])
+    }
+
+    @Test
+    func transportFailuresDoNotRetryOrLaunchGrammarSubrequests() async throws {
+        let fixture = try WorkflowFixture()
+        defer { fixture.cleanUp() }
+        let model = fixture.model
+        let cases = [
+            ("http 401", "401"), ("http 403", "403"), ("http 429", "429"),
+            ("http 503", "503"), ("offline", "断开"), ("timeout", "超时"), ("cancel", "取消")
+        ]
+        for action in ["translate", "grammar"] {
+            for (text, reason) in cases {
+                let count = fixture.requests.count
+                model.present(selection: text, requestedActionID: action)
+                #expect(model.isLoading)
+                try assertResultCannotBeUsed(fixture)
+                try await waitUntil { !model.isLoading }
+                let issue = try #require(model.resultIssue)
+                #expect((issue.title + issue.message).contains(reason))
+                #expect(!issue.message.contains("secret-response-marker"))
+                #expect(fixture.requests.count == count + 1)
+                #expect(model.grammarResult == nil)
+                try assertResultCannotBeUsed(fixture)
+            }
+        }
+    }
+
+    @Test
+    func onlyInvalidModelJSONGetsOneRecoveryAttempt() async throws {
+        let fixture = try WorkflowFixture()
+        defer { fixture.cleanUp() }
+        let model = fixture.model
+        model.present(selection: "malformed forever", requestedActionID: "grammar")
+        try await waitUntil { !model.isLoading }
+        #expect(model.status == "格式错误")
+        #expect(model.grammarResult == nil)
+        #expect(fixture.requests.count == 2)
+        try assertResultCannotBeUsed(fixture)
+        model.present(selection: "empty schema", requestedActionID: "grammar")
+        try await waitUntil { !model.isLoading }
+        #expect(fixture.requests.count == 3)
+        try assertResultCannotBeUsed(fixture)
+        model.present(selection: "malformed once", requestedActionID: "translate")
+        try await waitUntil { model.status == "AI 完成" }
+        #expect(fixture.requests.count == 5)
+        #expect(fixture.requests.last?.messages.last?.content.contains("Previous response") == true)
+        #expect(try fixture.historyStore.load().map(\.sourceText) == ["malformed once"])
+    }
+
+    @Test
+    func partialGrammarRemainsReadableButCannotBeCollectedAsComplete() async throws {
+        let fixture = try WorkflowFixture()
+        defer { fixture.cleanUp() }
+        let model = fixture.model
+        model.present(selection: "partial grammar", requestedActionID: "grammar")
+        try await waitUntil { model.grammarResult != nil && model.isLoading }
+        try assertResultCannotBeUsed(fixture)
+        try await waitUntil { !model.isLoading }
+        #expect(model.status == "语法补全失败")
+        #expect(model.grammarResult != nil)
+        #expect(model.resultIssue?.message.contains("429") == true)
+        #expect(fixture.requests.count == 6)
+        try assertResultCannotBeUsed(fixture)
+    }
+
+    @Test
+    func changingServiceClearsGrammarCachesAndStopsEarlierRequests() async throws {
+        let fixture = try WorkflowFixture()
+        defer { fixture.cleanUp() }
+        let model = fixture.model
+        model.present(selection: "slow grammar", requestedActionID: "grammar")
+        try await waitUntil { fixture.requests.count == 1 }
+        model.aiServiceDidChange()
+        try await Task.sleep(for: .milliseconds(550))
+        #expect(fixture.requests.count == 1)
+        #expect(model.resultIssue == .serviceChanged)
+        try assertResultCannotBeUsed(fixture)
+        model.present(selection: WorkflowFixture.sentence, requestedActionID: "grammar")
+        try await waitUntil { model.status == "AI 完成" }
+        #expect(fixture.requests.count == 7)
+        #expect(!model.visibleLearningInsights.isEmpty)
+        model.aiServiceDidChange()
+        #expect(!model.canUseResult)
+        #expect(model.visibleLearningInsights.isEmpty)
+        #expect(model.grammarResult == nil)
+        model.regenerateCurrentAction()
+        try await waitUntil { model.status == "AI 完成" }
+        #expect(fixture.requests.count == 13)
+    }
+
+    @Test
+    func changingServiceCancelsFollowUpAndKeepsDraftWithoutPreviousTurns() async throws {
+        let fixture = try WorkflowFixture()
+        defer { fixture.cleanUp() }
+        let model = fixture.model
+        model.presentSnapshot(
+            sourceText: WorkflowFixture.sentence, sourceAppName: "Fixture", sourceAction: .translate,
+            resultSnapshot: WorkflowFixture.translation("old-context")
+        )
+        model.toggleFollowUpPane()
+        model.submitFollowUp("first question")
+        try await waitUntil { model.status == "追问完成" }
+        model.submitFollowUp("slow-anchored")
+        try await waitUntil { fixture.requests.count == 2 }
+        model.followUpDraft = "unsent question"
+        model.aiServiceDidChange()
+        try await Task.sleep(for: .milliseconds(650))
+        #expect(!model.isFollowUpLoading)
+        #expect(model.followUpThread.isEmpty)
+        #expect(model.followUpDraft == "unsent question")
+        #expect(!model.canUseFollowUp)
+        model.regenerateCurrentAction()
+        try await waitUntil { model.status == "AI 完成" }
+        #expect(model.followUpDraft == "unsent question")
+        model.submitFollowUp()
+        try await waitUntil { model.status == "追问完成" }
+        let prompt = try #require(fixture.requests.last?.messages.last?.content)
+        #expect(prompt.contains("unsent question"))
+        #expect(!prompt.contains("first question"))
+        #expect(!prompt.contains("old-context"))
+    }
+
+    private func assertResultCannotBeUsed(_ fixture: WorkflowFixture) throws {
+        let model = fixture.model
+        #expect(!model.canUseResult)
+        #expect(!model.canUseFollowUp)
+        #expect(!model.isAvailable(LingobarActionDescriptor(builtInAction: .collect)))
+        fixture.pasteboard.clearContents()
+        fixture.pasteboard.setString("private clipboard", forType: .string)
+        model.copyResult()
+        model.insertResult()
+        #expect(fixture.pasteboard.string(forType: .string) == "private clipboard")
+        #expect(model.saveCurrentPhrase() == nil)
+        #expect(model.collectFragment(.init(title: "old", note: "旧结果", type: "短语")) == nil)
+        model.saveCurrentHistorySnapshot()
+        model.submitFollowUp("should not send")
+        #expect(!model.isFollowUpLoading)
+        #expect(try fixture.phraseStore.load().isEmpty)
+        #expect(try fixture.historyStore.load().isEmpty)
+    }
+
     @Test
     func followUp503RestoresDraftAndRetriesSameTurn() async throws {
         let fixture = try WorkflowFixture()
@@ -153,8 +345,9 @@ struct WorkflowTests {
         model.present(selection: "slow translation", requestedActionID: "translate")
         try await waitUntil { fixture.requests.count == 1 }
         model.presentSelectionLauncher(selection: "steep")
-        try await waitUntil { WorkflowURLProtocol.fixture.responsesDelivered == 1 }
-        try await Task.sleep(for: .milliseconds(50))
+        try await waitUntil { WorkflowURLProtocol.fixture.responsesCancelled == 1 }
+        try await Task.sleep(for: .milliseconds(500))
+        #expect(WorkflowURLProtocol.fixture.responsesDelivered == 0)
         #expect(model.mode == .launcher)
         #expect(model.selectedText == "steep")
         #expect(!model.showsResult)
@@ -165,6 +358,51 @@ struct WorkflowTests {
         try await waitUntil { model.status == "AI 完成" }
         #expect(fixture.requests.count == 2)
         #expect(try fixture.historyStore.load().map(\.sourceText) == ["steep"])
+    }
+
+    @Test
+    func dismissingThePanelCancelsGrammarEvenAfterChangingTheSelection() async throws {
+        let fixture = try WorkflowFixture()
+        defer { fixture.cleanUp() }
+        let model = fixture.model
+        model.present(selection: "slow grammar", requestedActionID: "grammar")
+        try await waitUntil { fixture.requests.count == 1 }
+        model.presentSelectionLauncher(selection: "steep")
+        #expect(!model.isLoading)
+        model.cancelPendingRequests()
+        try await Task.sleep(for: .milliseconds(850))
+        #expect(fixture.requests.count == 1)
+        #expect(WorkflowURLProtocol.fixture.responsesDelivered == 0)
+        #expect(try fixture.historyStore.load().isEmpty)
+
+        model.present(selection: "slow grammar", requestedActionID: "grammar")
+        #expect(model.isLoading)
+        try await waitUntil { fixture.requests.count == 2 }
+        model.cancelPendingRequests()
+        try await waitUntil { WorkflowURLProtocol.fixture.responsesCancelled == 2 }
+    }
+
+    @Test
+    func deletingTruncatedHistoryCancelsLongSourceAndPreventsLateRestoration() async throws {
+        let fixture = try WorkflowFixture()
+        defer { fixture.cleanUp() }
+        let model = fixture.model
+        let source = "   slow grammar " + String(repeating: "Maya set aside twenty minutes. ", count: 85)
+        model.present(selection: source, requestedActionID: "translate")
+        try await waitUntil { model.status == "AI 完成" }
+        let record = try #require(fixture.historyStore.load().first)
+        #expect(record.sourceText.count == LingobarHistoryLimits.sourceTextLength)
+        #expect(!model.discardLearningContent(matching: "slow grammar"))
+        #expect(model.canUseResult)
+        model.perform(.grammar)
+        try await waitUntil { fixture.requests.count == 2 }
+        try fixture.historyStore.delete(id: record.id)
+        #expect(model.discardLearningContent(matching: record.sourceText))
+        try await Task.sleep(for: .milliseconds(850))
+        #expect(fixture.requests.count == 2)
+        #expect(try fixture.historyStore.load().isEmpty)
+        #expect(!model.canUseResult)
+        #expect(model.selectedText.isEmpty)
     }
 
     @Test
@@ -275,6 +513,7 @@ private final class WorkflowFixture {
     var phraseFile: URL { phraseDirectory.appending(path: "phrases.json") }
     var historyFile: URL { historyDirectory.appending(path: "history.json") }
     let session: URLSession
+    let pasteboard = NSPasteboard.withUniqueName()
     let model: LingobarViewModel
     let phraseStore: PhraseStore
     let historyStore: LingobarHistoryStore
@@ -296,11 +535,14 @@ private final class WorkflowFixture {
         )
         phraseStore = PhraseStore(fileURL: directory.appending(path: "phrases/phrases.json"))
         historyStore = LingobarHistoryStore(fileURL: directory.appending(path: "history/history.json"))
-        model = LingobarViewModel(store: phraseStore, historyStore: historyStore, makeAIClient: { client })
+        model = LingobarViewModel(
+            store: phraseStore, historyStore: historyStore, pasteboard: pasteboard, makeAIClient: { client }
+        )
     }
 
     func cleanUp() {
         session.invalidateAndCancel()
+        pasteboard.releaseGlobally()
         try? FileManager.default.removeItem(at: directory)
     }
 
@@ -317,13 +559,16 @@ private final class WorkflowRequestRecorder: @unchecked Sendable {
     private let lock = NSLock()
     private var recorded: [OpenAIChatRequest] = []
     private var delivered = 0
+    private var cancelled = 0
     var requests: [OpenAIChatRequest] { lock.withLock { recorded } }
     var responsesDelivered: Int { lock.withLock { delivered } }
+    var responsesCancelled: Int { lock.withLock { cancelled } }
 
     func reset() {
         lock.withLock {
             recorded.removeAll()
             delivered = 0
+            cancelled = 0
         }
     }
 
@@ -333,6 +578,10 @@ private final class WorkflowRequestRecorder: @unchecked Sendable {
 
     func recordDelivery() {
         lock.withLock { delivered += 1 }
+    }
+
+    func recordCancellation() {
+        lock.withLock { cancelled += 1 }
     }
 }
 
@@ -351,16 +600,23 @@ private final class WorkflowURLProtocol: URLProtocol, @unchecked Sendable {
             Self.fixture.record(chat)
             let system = try #require(chat.messages.first?.content)
             let user = try #require(chat.messages.last?.content)
+            if let code = ["offline": URLError.notConnectedToInternet, "timeout": .timedOut, "cancel": .cancelled][user] {
+                client?.urlProtocol(self, didFailWithError: URLError(code))
+                return
+            }
             let shouldFail = system.contains("follow-up chatbot") && user.contains("503-first")
                 && Self.fixture.requests.filter { $0.messages.last?.content.contains("503-first") == true }.count == 1
+            let requestedCode = user.hasPrefix("http ") ? Int(user.dropFirst(5)) : nil
+            let sideFailure = system.contains("partial grammar") && system.contains("Return keys: collocations")
+            let responseCode = requestedCode ?? (sideFailure ? 429 : (shouldFail ? 503 : 200))
             let (completion, delay) = completion(system: system, user: user)
-            let responseData = try JSONSerialization.data(withJSONObject: [
+            let responseData = try responseCode != 200 ? Data("secret-response-marker".utf8) : JSONSerialization.data(withJSONObject: [
                 "choices": [["message": ["role": "assistant", "content": completion]]]
             ])
             let url = try #require(request.url)
             DispatchQueue.global().asyncAfter(deadline: .now() + delay) { [self] in
                 guard !lock.withLock({ stopped }) else { return }
-                let response = HTTPURLResponse(url: url, statusCode: shouldFail ? 503 : 200, httpVersion: nil, headerFields: nil)!
+                let response = HTTPURLResponse(url: url, statusCode: responseCode, httpVersion: nil, headerFields: nil)!
                 client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
                 client?.urlProtocol(self, didLoad: responseData)
                 client?.urlProtocolDidFinishLoading(self)
@@ -373,6 +629,7 @@ private final class WorkflowURLProtocol: URLProtocol, @unchecked Sendable {
 
     override func stopLoading() {
         lock.withLock { stopped = true }
+        Self.fixture.recordCancellation()
     }
 
     private func body() -> Data? {
@@ -391,6 +648,8 @@ private final class WorkflowURLProtocol: URLProtocol, @unchecked Sendable {
     }
 
     private func completion(system: String, user: String) -> (String, TimeInterval) {
+        if user.hasPrefix("malformed forever") || user == "malformed once" { return ("not JSON", 0) }
+        if user == "empty schema" { return ("{}", 0) }
         if system.contains("follow-up chatbot") {
             let question = user.split(separator: "\n").first { $0 != "Follow-up question:" } ?? ""
             let answer = #"{"answer":"answer for \#(question)","key":null}"#
@@ -398,7 +657,7 @@ private final class WorkflowURLProtocol: URLProtocol, @unchecked Sendable {
         }
         if system.contains("Analyze the user's English sentence") {
             let spine = #"{"sourceSentence":"\#(user)","chineseMeaning":"玛雅留出二十分钟读书。","chunks":[{"id":"a","role":"subject","text":"Maya","label":"主语","note":""},{"id":"b","role":"predicate","text":"set aside","label":"谓语","note":""}]}"#
-            return (spine, 0.05)
+            return (spine, user.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("slow grammar") ? 0.45 : 0.05)
         }
         if system.contains("canonical parse") {
             if system.contains("Return keys: collocations") {

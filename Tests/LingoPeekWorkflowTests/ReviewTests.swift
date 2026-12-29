@@ -5,6 +5,185 @@ import Testing
 
 struct ReviewTests {
     @Test
+    func recallAndAnswerUseOnlyTheChosenSentenceAndMeaning() {
+        let material = ReviewMaterial(
+            source: .init(kind: .collection, id: UUID()),
+            expression: "set aside",
+            originalSentence: "We set aside some money for repairs.",
+            meaning: "留出资金",
+            contexts: [
+                ReviewContext(sentence: "Maya set aside twenty minutes to read.", meaning: "留出时间"),
+                ReviewContext(sentence: "Set aside the blue folder.")
+            ]
+        )
+        let original = ReviewPrompt(material: material, context: nil)
+        #expect(String(original.cue.characters) == material.originalSentence)
+        #expect(original.meaning == "留出资金")
+
+        let reading = ReviewPrompt(material: material, context: material.contexts[0])
+        #expect(String(reading.cue.characters) == material.contexts[0].sentence)
+        #expect(!String(reading.cue.characters).contains("留出"))
+        #expect(reading.meaning == "留出时间")
+
+        let withoutMeaning = ReviewPrompt(material: material, context: material.contexts[1])
+        #expect(String(withoutMeaning.cue.characters) == "____ the blue folder.")
+        #expect(withoutMeaning.spellingHint == "提示 · 2 个词，首字母是 s、a")
+        #expect(withoutMeaning.meaning.isEmpty)
+        #expect(withoutMeaning.sentence == "Set aside the blue folder.")
+    }
+
+    @Test
+    func standaloneWordsAndBilingualSourcesNeverExposeTheStoredAnswer() {
+        let source = ReviewSourceKey(kind: .corpus, id: UUID())
+        for sentence in ["", "Lantern", "A lantern is a 灯笼.", "灯笼"] {
+            let material = ReviewMaterial(
+                source: source, expression: "lantern", originalSentence: sentence, meaning: "灯笼"
+            )
+            let card = ReviewPrompt(material: material, context: nil)
+            #expect(String(card.cue.characters) == "lantern")
+            #expect(card.meaning == "灯笼")
+            #expect(card.kind == .meaning)
+        }
+        let empty = ReviewPrompt(
+            material: ReviewMaterial(source: source, expression: "steep", originalSentence: ""),
+            context: nil
+        )
+        #expect(String(empty.cue.characters) == "steep")
+        #expect(empty.kind == .selfPractice)
+        #expect(empty.meaning.isEmpty)
+        #expect(empty.spellingHint == nil)
+    }
+
+    @Test
+    func longSelectionsKeepTheRelevantSentenceAndPreserveTheFullSource() {
+        let target = "Maya set aside twenty minutes to read."
+        let padding = String(repeating: "We went through the notes. ", count: 14)
+        let sentence = padding + target + " " + padding
+        let prompt = ReviewPrompt(
+            material: ReviewMaterial(
+                source: .init(kind: .corpus, id: UUID()), expression: "set aside",
+                originalSentence: sentence, meaning: "留出时间"
+            ),
+            context: nil
+        )
+        #expect(prompt.isExcerpt)
+        #expect(String(prompt.cue.characters) == target)
+        #expect(prompt.sentence == sentence.trimmingCharacters(in: .whitespacesAndNewlines))
+    }
+
+    @Test
+    func collectionLabelsStayInTheLibraryButAreNotDefinitions() throws {
+        for label in ["来自原文", "主改写", "追问回答", "例句 12"] {
+            let saved = SavedPhrase(title: "set aside", note: label, type: "短语")
+            let item = try #require(LingobarHubLibrary.collectionItems(from: [saved]).first)
+            let entry = try #require(CorpusIndex(history: [], collection: [saved]).entries.first)
+            #expect(item.note == label)
+            #expect(entry.contexts.first?.meaning == nil)
+            #expect(ReviewMaterial(collectionItem: item).meaning.isEmpty)
+            let legacy = ReviewMaterial(
+                source: .init(kind: .collection, id: item.id), expression: item.title,
+                originalSentence: "We set aside ten minutes.", meaning: label
+            )
+            #expect(ReviewPrompt(material: legacy, context: nil).kind == .fillGap)
+            #expect(legacy.meaning == label)
+        }
+        for note in ["来自原文的一条笔记", "例句 12 说明的是预算", "正式", "留出资金"] {
+            #expect(CorpusExpression.studyMeaning(note, for: "set aside") == note)
+        }
+    }
+
+    @Test
+    func blanksMatchCompleteExpressionsIncludingSmartQuotes() {
+        let phrase = HighlightedExpression("I can’t  wait! I CAN'T WAIT.", expression: "can't wait")
+        #expect(phrase.withBlanks == "I ____! I ____.")
+        #expect(phrase.matches.count == 2)
+        let word = HighlightedExpression("Art isn't part of art-house films.", expression: "art")
+        #expect(word.withBlanks == "____ isn't part of art-house films.")
+        let literal = HighlightedExpression("I write C++.", expression: "C++")
+        #expect(literal.withBlanks == "I write ____.")
+    }
+
+    @Test
+    func ratingPreviewsMatchTheScheduleOnNewAndPreviouslyReviewedCards() throws {
+        let fixture = try ReviewFixture()
+        defer { fixture.cleanup() }
+        let store = ReviewStore(fileURL: fixture.fileURL)
+        let calendar = try reviewCalendar("UTC")
+        var date = try reviewDate("2026-12-28T23:59:59Z")
+        var card = try #require(store.enqueue(fixture.material, at: date, calendar: calendar).cards.first)
+        #expect(ReviewRating.allCases.map(card.nextReviewLabel) == ["明天", "2 天后", "3 天后", "7 天后"])
+        for rating in [ReviewRating.fluent, .remembered, .vague, .forgot] {
+            let preview = card.nextReviewLabel(for: rating)
+            let result = try store.score(card.attempt, rating: rating, at: date, calendar: calendar)
+            card = try #require(result.snapshot.cards.first)
+            let expected = card.intervalDays == 1 ? "明天" : "\(card.intervalDays) 天后"
+            #expect(preview == expected)
+            #expect(card.dueDay == ReviewSchedule.dueDay(after: date, intervalDays: card.intervalDays, calendar: calendar))
+            date = try #require(card.dueDay.date(in: calendar))
+        }
+    }
+
+    @MainActor
+    @Test
+    func contextResetsOnNextCardAndStaleActionsCannotRateIt() throws {
+        let fixture = try ReviewFixture()
+        defer { fixture.cleanup() }
+        let store = ReviewStore(fileURL: fixture.fileURL)
+        let calendar = try reviewCalendar("UTC")
+        let now = try reviewDate("2026-12-28T23:15:00Z")
+        let model = ReviewModel(store: store, now: { now }, calendar: { calendar })
+        let original = try #require(store.enqueue(fixture.material, at: now.addingTimeInterval(-1), calendar: calendar).cards.first)
+        let second = ReviewMaterial(source: .init(kind: .collection, id: UUID()), expression: "lantern", originalSentence: "", meaning: "灯笼")
+        #expect(model.enqueue(second))
+        model.startSession()
+        #expect(model.contextPosition == 1)
+        model.nextContext()
+        #expect(model.contextPosition == 2)
+        model.nextContext()
+        #expect(model.selectedContext == nil)
+        model.nextContext()
+        model.reveal()
+        model.nextContext()
+        #expect(model.contextPosition == 2)
+        #expect(model.score(.remembered, for: original.attempt))
+        #expect(!model.isRevealed)
+        #expect(model.contextIndex == nil)
+        let next = try #require(model.currentCard)
+        #expect(next.material == second)
+        #expect(!model.score(.forgot, for: next.attempt))
+        model.reveal()
+        #expect(!model.score(.forgot, for: original.attempt))
+        #expect(model.score(.fluent, for: next.attempt))
+        #expect(model.events.map(\.rating) == [.remembered, .fluent])
+        #expect(model.nextDueDay == model.events.first?.nextDueDay)
+        #expect(model.setPaused(true, for: original.id))
+        #expect(model.nextDueDay == model.events.last?.nextDueDay)
+        #expect(model.setPaused(true, for: next.id))
+        #expect(model.nextDueDay == nil)
+    }
+
+    @MainActor
+    @Test
+    func travellingBackOneDayRemovesANotYetDueCardFromPractice() throws {
+        let fixture = try ReviewFixture()
+        defer { fixture.cleanup() }
+        let store = ReviewStore(fileURL: fixture.fileURL)
+        let now = try reviewDate("2026-12-28T23:15:00Z")
+        var calendar = try reviewCalendar("Asia/Singapore")
+        let model = ReviewModel(store: store, now: { now }, calendar: { calendar })
+        #expect(model.enqueue(fixture.material))
+        model.startSession()
+        let card = try #require(model.currentCard)
+        model.reveal()
+        calendar = try reviewCalendar("America/Los_Angeles")
+        #expect(model.reload())
+        #expect(model.phase == .queue)
+        #expect(model.dueCount == 0)
+        #expect(!model.score(.fluent, for: card.attempt))
+        #expect(model.events.isEmpty)
+    }
+
+    @Test
     func ratingsUseDefinedIntervalsAndCaps() {
         #expect(ReviewRating.allCases.map { ReviewSchedule.intervalDays(previous: 0, rating: $0) } == [1, 2, 3, 7])
         #expect(ReviewRating.allCases.map { ReviewSchedule.intervalDays(previous: 9, rating: $0) } == [1, 4, 18, 27])

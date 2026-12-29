@@ -139,7 +139,7 @@ struct LearningSharedWorkflowTests {
         try LearningSharedScreenshots.hub("04-corpus-contexts.png", state: hub)
         if LearningSharedScreenshots.isEnabled {
             var revisited: LingobarHubLibraryItem?
-            try LearningSharedScreenshots.clickHub(CGPoint(x: 486, y: 418), state: hub) { revisited = $0 }
+            try LearningSharedScreenshots.clickHub(LearningSharedScreenshots.revisitHistoryPoint, state: hub) { revisited = $0 }
             #expect(revisited?.sourceText == second)
             #expect(try data.lookups.load().count == 2)
         }
@@ -155,7 +155,10 @@ struct LearningSharedWorkflowTests {
         if LearningSharedScreenshots.isEnabled {
             hub.showCorpus(entry.id)
             try LearningSharedScreenshots.clickHub(CGPoint(x: 828, y: 170), state: hub)
-            #expect(hub.toastMessage == "此表达已在复习队列")
+            #expect(hub.selectedSection == .review)
+            #expect(data.review.phase == .practice)
+            #expect(data.review.events.isEmpty)
+            data.review.endPractice()
         } else {
             hub.addCorpusToReview(entry, entry.contexts.first)
         }
@@ -176,14 +179,14 @@ struct LearningSharedWorkflowTests {
         try LearningSharedScreenshots.hub("07-recall.png", state: hub)
         #expect(!data.review.score(.remembered, for: card.attempt))
         if LearningSharedScreenshots.isEnabled {
-            try LearningSharedScreenshots.clickHub(CGPoint(x: 293, y: 302), state: hub)
+            try LearningSharedScreenshots.clickHub(CGPoint(x: 293, y: 251), state: hub)
         } else {
             data.review.reveal()
         }
         #expect(data.review.isRevealed)
         try LearningSharedScreenshots.hub("08-revealed.png", state: hub)
         if LearningSharedScreenshots.isEnabled {
-            try LearningSharedScreenshots.clickHub(CGPoint(x: 410, y: 308), state: hub)
+            try LearningSharedScreenshots.clickHub(CGPoint(x: 628, y: 335), state: hub)
             #expect(data.review.events.first?.rating == .remembered)
         } else {
             #expect(data.review.score(.remembered, for: card.attempt))
@@ -200,7 +203,7 @@ struct LearningSharedWorkflowTests {
         try LearningSharedScreenshots.hub("10-home-reloaded.png", state: restarted)
         if LearningSharedScreenshots.isEnabled {
             let source = try #require(restarted.growthDashboard.recentSources.first)
-            try LearningSharedScreenshots.clickHub(CGPoint(x: 545, y: 561), state: restarted)
+            try LearningSharedScreenshots.clickHub(CGPoint(x: 545, y: 420), state: restarted)
             switch source.id.kind {
             case .corpus:
                 #expect(restarted.selectedSection == .corpus)

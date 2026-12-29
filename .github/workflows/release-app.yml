@@ -26,6 +26,8 @@ jobs:
     env:
       RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
       PACKAGE_ARCH: arm64
+      # Swift 6.3.3 crashes in IR generation for the optimized app.
+      DEVELOPER_DIR: /Applications/Xcode_26.3.app/Contents/Developer
 
     steps:
       - name: Check out repository

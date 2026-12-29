@@ -1,3 +1,4 @@
+import Combine
 import Foundation
 import LingobarCore
 import SwiftUI
@@ -51,10 +52,10 @@ struct ReviewView: View {
             .frame(maxWidth: .infinity)
         }
         .id(model.currentCard?.attempt)
-        .onReceive(NotificationCenter.default.publisher(for: .NSCalendarDayChanged)) { _ in
+        .onReceive(NotificationCenter.default.publisher(for: .NSCalendarDayChanged).receive(on: DispatchQueue.main)) { _ in
             if model.errorMessage == nil { model.reload() }
         }
-        .onReceive(NotificationCenter.default.publisher(for: .NSSystemTimeZoneDidChange)) { _ in
+        .onReceive(NotificationCenter.default.publisher(for: .NSSystemTimeZoneDidChange).receive(on: DispatchQueue.main)) { _ in
             if model.errorMessage == nil { model.reload() }
         }
         .confirmationDialog(

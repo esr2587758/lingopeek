@@ -153,7 +153,10 @@ struct ServicePrivacyTests {
         editor.switchProfile(a)
         editor.updateToken("redaction-fixture")
         editor.testConnection { _ in "redaction-fixture" }
-        try await Task.sleep(for: .milliseconds(75))
+        let deadline = ContinuousClock.now + .seconds(2)
+        while editor.feedback == .testing && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
         #expect(!String(describing: editor.feedback).contains("redaction-fixture"))
         if case .success = editor.feedback {} else { Issue.record("Missing success state") }
         editor.testConnection { _ in

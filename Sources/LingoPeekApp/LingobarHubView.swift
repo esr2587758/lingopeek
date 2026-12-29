@@ -756,7 +756,7 @@ struct LingobarHubView: View {
             guard state.isVisible, state.selectedSection != .settings, state.entryDraft == nil else { return }
             state.refreshLibrary()
         }
-        .onReceive(NotificationCenter.default.publisher(for: .NSCalendarDayChanged)) { _ in
+        .onReceive(NotificationCenter.default.publisher(for: .NSCalendarDayChanged).receive(on: DispatchQueue.main)) { _ in
             if state.selectedSection != .review && state.learning.review.errorMessage == nil {
                 state.learning.review.reload()
             }

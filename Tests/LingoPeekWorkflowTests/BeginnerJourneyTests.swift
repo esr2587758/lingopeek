@@ -121,6 +121,44 @@ struct BeginnerJourneyTests {
 
 final class BeginnerJourneyUITests: XCTestCase {
     @MainActor
+    func testBackgroundDateChangesRefreshTheVisibleReviewSchedule() throws {
+        try XCTSkipUnless(LearningSharedScreenshots.isEnabled && AppSettings.usesIsolatedUITestData)
+        NSApplication.shared.setActivationPolicy(.prohibited)
+        let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let data = LearningSharedData(directory: directory)
+        let writer = LearningSharedData(directory: directory)
+        let state = LingobarHubState(learning: data)
+        let view = LingobarHubView(state: state, onClose: {}, onOpenAccessibility: {}, onRelaunch: { _ in })
+        let (window, host) = LearningSharedScreenshots.hosted(view: view, size: NSSize(width: 920, height: 624))
+        defer { window.close() }
+        window.setFrameOrigin(NSPoint(x: -2000, y: -2000))
+        window.orderFrontRegardless()
+        RunLoop.current.run(until: Date().addingTimeInterval(0.2))
+        try LearningSharedScreenshots.capture("schedule-before.png", host: host)
+        let material = ReviewMaterial(source: .init(kind: .collection, id: UUID()), expression: "end up",
+                                      originalSentence: "We ended up staying.", meaning: "结果却")
+        XCTAssertTrue(writer.review.enqueue(material))
+        let card = try XCTUnwrap(writer.review.cards.first)
+        func simulateChange(_ name: Notification.Name, expected: Int) {
+            DispatchQueue.global().async { NotificationCenter.default.post(name: name, object: nil) }
+            let deadline = Date().addingTimeInterval(2)
+            while data.review.dueCount != expected && Date() < deadline {
+                RunLoop.current.run(until: Date().addingTimeInterval(0.02))
+            }
+            XCTAssertEqual(data.review.dueCount, expected)
+        }
+        simulateChange(.NSCalendarDayChanged, expected: 1)
+        try LearningSharedScreenshots.capture("schedule-after.png", host: host)
+        state.selectedSection = .review
+        RunLoop.current.run(until: Date().addingTimeInterval(0.2))
+        XCTAssertTrue(writer.review.setPaused(true, for: card.id))
+        simulateChange(.NSSystemTimeZoneDidChange, expected: 0)
+        XCTAssertTrue(writer.review.setPaused(false, for: card.id))
+        simulateChange(.NSCalendarDayChanged, expected: 1)
+    }
+
+    @MainActor
     func testFirstLessonToCollectionAndSettings() throws {
         try XCTSkipUnless(
             LearningSharedScreenshots.isEnabled && AppSettings.usesIsolatedUITestData,
@@ -151,8 +189,9 @@ final class BeginnerJourneyUITests: XCTestCase {
         }
 
         state.chooseLessons(.basics)
+        RunLoop.current.run(until: Date().addingTimeInterval(0.15))
         try capture("01-home")
-        try LearningSharedScreenshots.click(CGPoint(x: 278, y: 206), in: window)
+        try LearningSharedScreenshots.click(CGPoint(x: 270, y: 217), in: window)
         try capture("02-reveal")
         XCTAssertTrue(try data.phrases.load().isEmpty)
         XCTAssertTrue(try data.history.load().isEmpty)

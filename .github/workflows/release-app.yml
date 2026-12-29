@@ -103,6 +103,10 @@ jobs:
           {
             echo "# LingoPeek ${VERSION}"
             echo
+            if [[ -f "docs/releases/${VERSION}.md" ]]; then
+              cat "docs/releases/${VERSION}.md"
+              echo
+            fi
             echo "Build ${GITHUB_RUN_NUMBER} from ${GITHUB_SHA}."
           } > dist/release-notes.md
 
